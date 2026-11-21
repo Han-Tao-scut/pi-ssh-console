@@ -14,10 +14,12 @@ import * as net from "node:net";
 import { performance } from "node:perf_hooks";
 
 import { styled, type AnsiStyle } from "./ansi.ts";
+import { mapWithConcurrency } from "./concurrency.ts";
 import { formatMemory } from "./host-metrics.ts";
 import type { HostResourceState, HostResources, SshProfile } from "./types.ts";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 2_000;
+const DEFAULT_PROBE_CONCURRENCY = 2;
 
 export type HostState =
   | "checking"
@@ -45,6 +47,11 @@ export interface HostStatus {
 export interface ProbeOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+}
+
+export interface ProbeHostsOptions extends ProbeOptions {
+  /** Maximum number of probes in flight. Defaults to two. */
+  readonly concurrency?: number;
 }
 
 function abortedError(): Error {
@@ -208,13 +215,22 @@ export async function probeHost(
   };
 }
 
-/** Probe every profile in the order it appears in the config file. */
+/**
+ * Probe every profile in the order it appears in the config file.
+ *
+ * Probes are deliberately limited rather than all started at once: several
+ * configured hosts are easy to open together, and sshd's MaxStartups limit
+ * treats that burst as a connection flood.
+ */
 export async function probeHosts(
   profiles: Readonly<Record<string, SshProfile>>,
-  options: ProbeOptions = {},
+  options: ProbeHostsOptions = {},
 ): Promise<HostStatus[]> {
-  return Promise.all(
-    Object.entries(profiles).map(([name, profile]) => probeHost(name, profile, options)),
+  const entries = Object.entries(profiles);
+  return mapWithConcurrency(
+    entries,
+    options.concurrency ?? DEFAULT_PROBE_CONCURRENCY,
+    ([name, profile]) => probeHost(name, profile, options),
   );
 }
 

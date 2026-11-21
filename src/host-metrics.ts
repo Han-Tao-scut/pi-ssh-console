@@ -124,6 +124,13 @@ export function describeHostMetricsError(error: unknown): string {
   if (error instanceof UnknownHostKeyError || error instanceof HostKeyChangedError) return "host key";
   const message = error instanceof Error ? error.message : String(error);
   if (/unsupported/i.test(message)) return "unsupported";
+  if (/refused the connection|econnrefused/i.test(message)) return "refused";
+  if (/host not found|enotfound|eai_again|eai_fail/i.test(message)) return "dns";
+  if (/enetunreach|ehostunreach|unreachable/i.test(message)) return "unreachable";
+  if (/not allowed at this time/i.test(message)) return "ssh blocked";
+  if (/connection lost before handshake|handshake failed|connection reset|connection closed|econnreset/i.test(message)) {
+    return "handshake";
+  }
   if (/timed out|timeout|cancelled|canceled/i.test(message)) return "timeout";
   return "unavailable";
 }
@@ -131,6 +138,20 @@ export function describeHostMetricsError(error: unknown): string {
 /** Permanent labels are not retried on the regular refresh timer. */
 export function isPermanentHostMetricsError(label: string): boolean {
   return label === "auth" || label === "host key" || label === "unsupported";
+}
+
+/**
+ * How long to wait before retrying a transient sampling failure.
+ *
+ * A rejected handshake is usually sshd shedding a connection burst; retrying
+ * immediately keeps the burst alive. A command timeout also deserves a pause,
+ * while unknown failures can use the normal refresh cadence.
+ */
+export function hostMetricsBackoffMs(label: string): number {
+  if (isPermanentHostMetricsError(label)) return 0;
+  if (label === "handshake" || label === "ssh blocked") return 60_000;
+  if (label === "timeout" || label === "unavailable") return 30_000;
+  return 0;
 }
 
 export function formatMemory(bytes: number): string {

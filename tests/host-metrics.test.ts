@@ -6,6 +6,7 @@ import {
   collectHostResources,
   describeHostMetricsError,
   formatMemory,
+  hostMetricsBackoffMs,
   parseHostMetrics,
 } from "../src/host-metrics.ts";
 import type { SshProfile } from "../src/types.ts";
@@ -58,7 +59,28 @@ describe("resource metrics", () => {
   it("turns connection failures into short UI labels", () => {
     assert.strictEqual(describeHostMetricsError(new Error("metrics timeout")), "timeout");
     assert.strictEqual(describeHostMetricsError(new Error("unsupported: no /proc")), "unsupported");
+    assert.strictEqual(
+      describeHostMetricsError(new Error("Connection lost before handshake")),
+      "handshake",
+    );
+    assert.strictEqual(describeHostMetricsError(new Error("read ECONNRESET")), "handshake");
+    assert.strictEqual(
+      describeHostMetricsError(new Error("Not allowed at this time")),
+      "ssh blocked",
+    );
+    assert.strictEqual(
+      describeHostMetricsError(new Error("example:22 refused the connection.")),
+      "refused",
+    );
+    assert.strictEqual(describeHostMetricsError(new Error("Host not found: example")), "dns");
     assert.strictEqual(describeHostMetricsError(new Error("random failure")), "unavailable");
+  });
+
+  it("backs off a rejected handshake longer than an unknown failure", () => {
+    assert.strictEqual(hostMetricsBackoffMs("handshake"), 60_000);
+    assert.strictEqual(hostMetricsBackoffMs("ssh blocked"), 60_000);
+    assert.strictEqual(hostMetricsBackoffMs("timeout"), 30_000);
+    assert.strictEqual(hostMetricsBackoffMs("auth"), 0);
   });
 
   it("reads a real Linux host over SSH", async (t) => {

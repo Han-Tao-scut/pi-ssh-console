@@ -30,7 +30,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { getActiveProfile, getConfig, getProfiles, loadConfig } from "./src/config.ts";
+import { getConfig, loadConfig } from "./src/config.ts";
 import { SshSetupTool } from "./src/tools/ssh-setup.ts";
 import { SshStatusTool } from "./src/tools/ssh-status.ts";
 import { SshProfileTool } from "./src/tools/ssh-profile.ts";
@@ -44,22 +44,8 @@ import { SshDoctorTool } from "./src/tools/ssh-doctor.ts";
 import { SshTunnelTool } from "./src/tools/ssh-tunnel.ts";
 import { listTunnels, onTunnelsChanged, stopAllTunnels } from "./src/tunnels.ts";
 import { createSshIndicator } from "./src/ui.ts";
-import {
-  formatCheckedAt,
-  initialHostStatuses,
-  isAbortError,
-  mergeHostResources,
-  probeHosts,
-  reconcileHostStatuses,
-  type HostStatus,
-} from "./src/host-status.ts";
-import {
-  collectHostResources,
-  describeHostMetricsError,
-  isPermanentHostMetricsError,
-} from "./src/host-metrics.ts";
+import { getHostMonitor, type HostMonitorSnapshot } from "./src/host-monitor.ts";
 
-const HOST_REFRESH_INTERVAL_MS = 30_000;
 const TOOL_REFRESH_DELAY_MS = 300;
 
 export default function (pi: ExtensionAPI) {
@@ -84,182 +70,33 @@ export default function (pi: ExtensionAPI) {
   // a host profile changes.
   let showSsh: ReturnType<typeof createSshIndicator> | null = null;
   let tunnels = listTunnels();
-  let hosts: HostStatus[] = initialHostStatuses(getProfiles());
-  let checkedAt: string | undefined;
-  let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  let hostSnapshot: HostMonitorSnapshot = {
+    hosts: [],
+    activeProfile: null,
+    checkedAt: undefined,
+  };
   let toolRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let probeAbort: AbortController | null = null;
-  let metricsAbort: AbortController | null = null;
-  let refreshing = false;
-  let refreshAgain = false;
-  let refreshingMetrics = false;
-  let refreshMetricsAgain = false;
+  let unsubscribeHosts: (() => void) | null = null;
 
   function render(): void {
     showSsh?.({
-      hosts,
-      activeProfile: getActiveProfile(),
+      hosts: hostSnapshot.hosts,
+      activeProfile: hostSnapshot.activeProfile,
       tunnels,
-      checkedAt,
+      checkedAt: hostSnapshot.checkedAt,
     });
   }
 
-  async function performRefresh(): Promise<void> {
-    if (!showSsh) return;
-    if (refreshing) {
-      refreshAgain = true;
-      return;
-    }
-
-    refreshing = true;
-    try {
-      do {
-        refreshAgain = false;
-        const profiles = getProfiles();
-        hosts = reconcileHostStatuses(profiles, hosts);
-        render();
-
-        const controller = new AbortController();
-        probeAbort = controller;
-        try {
-          const next = await probeHosts(profiles, { signal: controller.signal });
-          if (controller.signal.aborted) return;
-          hosts = mergeHostResources(next, hosts);
-          checkedAt = formatCheckedAt(new Date());
-        } finally {
-          if (probeAbort === controller) probeAbort = null;
-        }
-        render();
-        void refreshResources();
-      } while (refreshAgain);
-    } catch (error) {
-      if (!isAbortError(error)) {
-        const profiles = getProfiles();
-        hosts = reconcileHostStatuses(profiles, hosts).map((host) => ({
-          ...host,
-          state: "error" as const,
-          detail: "probe failed",
-        }));
-        checkedAt = formatCheckedAt(new Date());
-        render();
-      }
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function refreshHosts(): void {
-    void performRefresh();
-  }
-
   /**
-   * Resource sampling is a second SSH session, so it gets its own aborts and
-   * never uses resolveForConnection: a passive refresh must not auto-upgrade
-   * credentials or trust a new host key.
+   * A finished SSH tool is the quickest signal that a profile changed. The
+   * monitor coalesces the burst when several sessions see the same result.
    */
-  async function refreshResources(): Promise<void> {
-    if (!showSsh) return;
-    if (refreshingMetrics) {
-      refreshMetricsAgain = true;
-      return;
-    }
-
-    refreshingMetrics = true;
-    try {
-      do {
-        refreshMetricsAgain = false;
-        const profiles = getProfiles();
-        const candidates = hosts.flatMap((host) => {
-          if (host.state !== "up") return [];
-          if (
-            host.resourceState === "error"
-            && host.resourceError
-            && isPermanentHostMetricsError(host.resourceError)
-          ) return [];
-          const profile = profiles[host.name];
-          return profile ? [{ name: host.name, profile }] : [];
-        });
-        if (candidates.length === 0) return;
-
-        const candidateNames = new Set(candidates.map((candidate) => candidate.name));
-        hosts = hosts.map((host) => (
-          candidateNames.has(host.name) && host.resourceState !== "ready"
-            ? { ...host, resourceState: "loading" as const, resourceError: undefined }
-            : host
-        ));
-        render();
-
-        const controller = new AbortController();
-        metricsAbort = controller;
-        let results: Array<
-          | { name: string; resources: Awaited<ReturnType<typeof collectHostResources>> }
-          | { name: string; error: string }
-          | { name: string; aborted: true }
-        >;
-        try {
-          results = await Promise.all(candidates.map(async (candidate) => {
-            try {
-              const resources = await collectHostResources(candidate.profile, {
-                signal: controller.signal,
-              });
-              return { name: candidate.name, resources };
-            } catch (error) {
-              if (isAbortError(error) || controller.signal.aborted) {
-                return { name: candidate.name, aborted: true as const };
-              }
-              return {
-                name: candidate.name,
-                error: describeHostMetricsError(error),
-              };
-            }
-          }));
-        } finally {
-          if (metricsAbort === controller) metricsAbort = null;
-        }
-
-        if (controller.signal.aborted) return;
-        const byName = new Map(results.map((result) => [result.name, result]));
-        hosts = hosts.map((host) => {
-          const result = byName.get(host.name);
-          if (!result || "aborted" in result) return host;
-          if ("resources" in result) {
-            return {
-              ...host,
-              resources: result.resources,
-              resourceState: "ready" as const,
-              resourceError: undefined,
-            };
-          }
-          return {
-            ...host,
-            resourceState: "error" as const,
-            resourceError: result.error,
-          };
-        });
-        render();
-      } while (refreshMetricsAgain);
-    } finally {
-      refreshingMetrics = false;
-    }
-  }
-
-  function clearPermanentResourceErrors(): void {
-    hosts = hosts.map((host) => (
-      host.resourceState === "error"
-      && host.resourceError
-      && isPermanentHostMetricsError(host.resourceError)
-        ? { ...host, resourceState: "loading" as const, resourceError: undefined }
-        : host
-    ));
-  }
-
   function scheduleRefresh(): void {
     if (!showSsh) return;
     if (toolRefreshTimer) clearTimeout(toolRefreshTimer);
     toolRefreshTimer = setTimeout(() => {
       toolRefreshTimer = null;
-      clearPermanentResourceErrors();
-      refreshHosts();
+      getHostMonitor().refreshNow({ clearPermanentErrors: true });
     }, TOOL_REFRESH_DELAY_MS);
     toolRefreshTimer.unref?.();
   }
@@ -272,40 +109,36 @@ export default function (pi: ExtensionAPI) {
   // A tunnel is the one thing here that outlives its tool call, so it must
   // not outlive the session that opened it.
   pi.on("session_shutdown", async () => {
-    if (refreshTimer) clearInterval(refreshTimer);
     if (toolRefreshTimer) clearTimeout(toolRefreshTimer);
-    refreshTimer = null;
     toolRefreshTimer = null;
-    probeAbort?.abort();
-    probeAbort = null;
-    metricsAbort?.abort();
-    metricsAbort = null;
-    refreshingMetrics = false;
-    refreshMetricsAgain = false;
+    unsubscribeHosts?.();
+    unsubscribeHosts = null;
     unsubscribeTunnels();
     showSsh?.({ hosts: [], activeProfile: null, tunnels: [], checkedAt: undefined });
     showSsh = null;
+    hostSnapshot = { hosts: [], activeProfile: null, checkedAt: undefined };
     await stopAllTunnels();
   });
 
   pi.on("session_start", async (_event: unknown, ctx: unknown) => {
     const uiCtx = ctx as { hasUI?: boolean; ui?: unknown };
     if (uiCtx.hasUI === false || !uiCtx.ui) {
+      unsubscribeHosts?.();
+      unsubscribeHosts = null;
       showSsh = null;
       return;
     }
     showSsh = createSshIndicator(ctx as never);
     tunnels = listTunnels();
-    hosts = initialHostStatuses(getProfiles());
-    checkedAt = undefined;
-    refreshingMetrics = false;
-    refreshMetricsAgain = false;
-    render();
-    refreshHosts();
 
-    if (refreshTimer) clearInterval(refreshTimer);
-    refreshTimer = setInterval(refreshHosts, HOST_REFRESH_INTERVAL_MS);
-    refreshTimer.unref?.();
+    // Every session draws a widget, but they all share one monitor. A second
+    // session subscribes to the same snapshot instead of starting a second
+    // 30-second probe loop.
+    unsubscribeHosts?.();
+    unsubscribeHosts = getHostMonitor().subscribe((next) => {
+      hostSnapshot = next;
+      render();
+    });
   });
 
   // Tool results are the quickest signal that the profile file changed.
