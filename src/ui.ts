@@ -1,37 +1,11 @@
-/**
- * Keeping configured hosts and running tunnels visible.
- *
- * A tunnel outlives the tool call that opened it, so a listing that has
- * scrolled out of view is not enough: an open forward the user has forgotten
- * about is a port on their machine reaching into someone else's network. The
- * same surface also shows the configured hosts and their TCP reachability, so
- * the user can see what the extension will connect to without running a tool.
- *
- * Pi offers two surfaces that survive scrolling -- a widget above the editor
- * and a status line in the footer -- and this uses whichever exists.
- *
- * Everything here is defensive. Extensions also run in rpc, json and print
- * modes where there is no interface at all, and an older pi may have neither
- * method; none of that is a reason for a transfer to fail.
- */
+/** Format SSH status for the terminal and the Pi Web card. */
 
 import { styled } from "./ansi.ts";
+import { formatMemory } from "./host-metrics.ts";
 import type { HostStatus } from "./host-status.ts";
-import { displayValue, renderHostLines } from "./host-status.ts";
+import { describeAuthMethod, displayValue, formatLatency, renderHostLines } from "./host-status.ts";
+import type { SessionConnectionSummary } from "./session-connections.ts";
 import type { RunningTunnel } from "./types.ts";
-
-const SURFACE_ID = "pi-ssh";
-
-/** The subset of pi's UI this module touches, all of it optional. */
-export interface UiSurface {
-  setWidget?: (id: string, lines: string[]) => void;
-  setStatus?: (id: string, text: string) => void;
-}
-
-export interface UiContext {
-  hasUI?: boolean;
-  ui?: UiSurface;
-}
 
 interface TunnelRow {
   readonly identity: string;
@@ -87,7 +61,7 @@ function styledTunnelRow(row: TunnelRow, widths: TunnelWidths): string {
   ].join("  ").trimEnd();
 }
 
-/** One styled line per tunnel, for the widget above the editor. */
+/** One styled line per tunnel. */
 export function renderTunnelLines(tunnels: ReadonlyArray<RunningTunnel>): string[] {
   const rows = tunnelRows(tunnels);
   if (rows.length === 0) return [];
@@ -118,78 +92,145 @@ export function renderTunnelStatus(tunnels: ReadonlyArray<RunningTunnel>): strin
   if (tunnels.length === 0) return "";
   if (tunnels.length === 1) {
     const [only] = tunnels;
-    return `SSH tunnel ${only.name} on ${only.listenAddress}`;
+    return `SSH tunnel ${displayValue(only.name)} on ${displayValue(only.listenAddress)}`;
   }
   return `${tunnels.length} SSH tunnels open`;
+}
+
+function connectionRows(connections: ReadonlyArray<SessionConnectionSummary>) {
+  return connections.map((connection) => ({
+    identity: displayValue(connection.profile ?? "") || "unnamed",
+    endpoint: `${displayValue(connection.user)}@${displayValue(connection.host)}:${connection.port}`,
+    count: connection.count,
+    statuses: connection.clients.map(connectionClientLabel).join(" · "),
+  }));
+}
+
+/** Compact countdown for an idle connection; never negative. */
+export function formatConnectionCountdown(deadlineAt: number, now = Date.now()): string {
+  const seconds = Math.max(0, Math.ceil((deadlineAt - now) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function connectionClientLabel(client: SessionConnectionSummary["clients"][number]): string {
+  if (client.activity === "active") return "in use";
+  if (client.activity === "held") return "held";
+  return client.idleDeadlineAt === undefined
+    ? "idle"
+    : `idle ${formatConnectionCountdown(client.idleDeadlineAt)}`;
+}
+
+/** One line per host with an established connection in this session. */
+export function renderConnectionLines(
+  connections: ReadonlyArray<SessionConnectionSummary>,
+): string[] {
+  if (connections.length === 0) return [];
+  const rows = connectionRows(connections);
+  const identityWidth = Math.max(...rows.map((row) => row.identity.length));
+  return rows.map((row) => {
+    const count = row.count > 1 ? `  ${styled(`×${row.count}`, "bold")}` : "";
+    return `  ${styled("●", "green")} ${styled(row.identity.padEnd(identityWidth), "bold")}${count}  ${row.endpoint}  ${styled(row.statuses, "dim")}`;
+  });
+}
+
+function renderConnectionSection(connections: ReadonlyArray<SessionConnectionSummary>): string[] {
+  if (connections.length === 0) return [];
+  const total = connections.reduce((sum, connection) => sum + connection.count, 0);
+  const rows = connectionRows(connections);
+  const plainRows = rows.map((row) =>
+    `  ● ${row.identity}${row.count > 1 ? `  ×${row.count}` : ""}  ${row.endpoint}  ${row.statuses}`,
+  );
+  const headerPlain = `Connections  ● ${total} open`;
+  const ruleWidth = Math.min(100, Math.max(headerPlain.length, ...plainRows.map((line) => line.length)));
+  return [
+    `${styled("Connections", "bold")}  ${styled("●", "bold", "green")} ${styled(`${total} open`, "green")}`,
+    styled("─".repeat(ruleWidth), "dim"),
+    ...renderConnectionLines(connections),
+  ];
 }
 
 export interface SshUiSnapshot {
   readonly hosts: ReadonlyArray<HostStatus>;
   readonly activeProfile: string | null;
+  readonly connections?: ReadonlyArray<SessionConnectionSummary>;
   readonly tunnels: ReadonlyArray<RunningTunnel>;
   readonly checkedAt?: string;
+  readonly busy?: boolean;
 }
 
-function sameLines(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
-  return left.length === right.length && left.every((line, index) => line === right[index]);
-}
-
-/** Hosts and tunnels share one expandable widget. */
-export function renderSshLines(snapshot: SshUiSnapshot): string[] {
-  const hostLines = renderHostLines(snapshot.hosts, snapshot.activeProfile, snapshot.checkedAt);
-  const tunnelLines = renderTunnelSection(snapshot.tunnels);
-  if (hostLines.length === 0) return tunnelLines;
-  if (tunnelLines.length === 0) return hostLines;
-  return [...hostLines, "", ...tunnelLines];
-}
-
-/** A compact footer summary for the same surface. */
-export function renderSshStatus(snapshot: SshUiSnapshot): string {
-  const parts: string[] = [];
-  if (snapshot.hosts.length > 0) {
-    const noun = snapshot.hosts.length === 1 ? "host" : "hosts";
-    parts.push(`${snapshot.hosts.length} SSH ${noun}`);
-    const unreachable = snapshot.hosts.filter((host) => (
-      host.state !== "up" && host.state !== "checking"
-    )).length;
-    if (unreachable > 0) parts.push(`${unreachable} unreachable`);
-  }
-  if (snapshot.tunnels.length > 0) {
-    const noun = snapshot.tunnels.length === 1 ? "tunnel" : "tunnels";
-    parts.push(`${snapshot.tunnels.length} ${noun}`);
-  }
-  return parts.join(" | ");
-}
-
-/**
- * Build the function that pushes hosts and tunnels onto the interface.
- * Returns a no-op when there is nothing to draw on, so callers need no
- * special case.
- */
-export function createSshIndicator(ctx: UiContext | undefined): (snapshot: SshUiSnapshot) => void {
-  const ui = ctx?.ui;
-  if (!ui || ctx?.hasUI === false) {
-    return () => {};
-  }
-
-  let lastLines: string[] | null = null;
-  let lastStatus: string | null = null;
-
-  return (snapshot) => {
-    const lines = renderSshLines(snapshot);
-    const status = renderSshStatus(snapshot);
-    try {
-      if (typeof ui.setWidget === "function" && (lastLines === null || !sameLines(lastLines, lines))) {
-        // An empty array clears the widget when nothing is configured or open.
-        ui.setWidget(SURFACE_ID, lines);
-        lastLines = lines;
-      }
-      if (typeof ui.setStatus === "function" && status !== lastStatus) {
-        ui.setStatus(SURFACE_ID, status);
-        lastStatus = status;
-      }
-    } catch {
-      // Whatever the interface does with this, it must not break SSH.
-    }
+/** Only these public fields may cross the Pi Web card boundary. */
+export function toCardState(snapshot: SshUiSnapshot) {
+  const state = {
+    busy: Boolean(snapshot.busy),
+    checkedAt: snapshot.checkedAt,
+    error: undefined as string | undefined,
+    hosts: snapshot.hosts.map((status) => ({
+      name: displayValue(status.name) || "(unnamed)",
+      user: displayValue(status.profile.user) || "?",
+      host: displayValue(status.profile.host) || "?",
+      port: Number.isInteger(status.profile.port) && status.profile.port > 0 && status.profile.port <= 65_535
+        ? status.profile.port : "?" as const,
+      address: status.address ? displayValue(status.address) : undefined,
+      active: status.name === snapshot.activeProfile,
+      auth: describeAuthMethod(status.profile),
+      hostKeyOff: status.profile.strictHostKey === false,
+      state: status.state,
+      jump: displayValue(status.jumpHost ?? status.profile.jump ?? "") || undefined,
+      detail: status.detail ? displayValue(status.detail) : undefined,
+      latency: status.latencyMs === undefined ? undefined : formatLatency(status.latencyMs),
+      resourceState: status.resourceState,
+      resourceError: status.resourceError ? displayValue(status.resourceError) : undefined,
+      resources: status.resources ? {
+        cpuThreads: status.resources.cpuThreads,
+        cpuPercent: status.resources.cpuPercent,
+        memoryTotal: formatMemory(status.resources.memoryTotalBytes),
+        memoryUsedPercent: status.resources.memoryUsedPercent,
+      } : undefined,
+    })),
+    connections: (snapshot.connections ?? []).map((connection) => ({
+      profile: displayValue(connection.profile ?? "") || "unnamed",
+      user: displayValue(connection.user) || "?",
+      host: displayValue(connection.host) || "?",
+      port: Number.isInteger(connection.port) && connection.port > 0 && connection.port <= 65_535
+        ? connection.port : "?" as const,
+      count: connection.count,
+      clients: connection.clients.map((client) => ({
+        activity: client.activity,
+        ...(client.idleDeadlineAt === undefined ? {} : { idleDeadlineAt: client.idleDeadlineAt }),
+      })),
+    })),
+    tunnels: snapshot.tunnels.map((tunnel) => ({
+      profile: displayValue(tunnel.profile),
+      name: displayValue(tunnel.name),
+      kind: tunnel.definition.kind,
+      listenAddress: displayValue(tunnel.listenAddress),
+      destHost: displayValue(tunnel.definition.destHost),
+      destPort: tunnel.definition.destPort,
+      connections: tunnel.connections,
+      expiresAt: tunnel.expiresAt,
+    })),
   };
+  // Pi Web drops props larger than 64 KiB instead of delivering them to the card.
+  if (JSON.stringify(state).length > 64 * 1024) {
+    return {
+      hosts: [],
+      connections: [],
+      tunnels: [],
+      busy: false,
+      checkedAt: undefined,
+      error: "Status exceeds Pi Web's 64 KiB card limit. Run /ssh-status in the pi terminal to view all hosts.",
+    };
+  }
+  return state;
+}
+
+/** Hosts, session connections and tunnels share the terminal view. */
+export function renderSshLines(snapshot: SshUiSnapshot): string[] {
+  const sections = [
+    renderHostLines(snapshot.hosts, snapshot.activeProfile, snapshot.checkedAt),
+    renderConnectionSection(snapshot.connections ?? []),
+    renderTunnelSection(snapshot.tunnels),
+  ].filter((section) => section.length > 0);
+  return sections.flatMap((section, index) => index === 0 ? section : ["", ...section]);
 }

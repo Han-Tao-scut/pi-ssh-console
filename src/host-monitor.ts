@@ -1,83 +1,43 @@
 /**
- * One host monitor per process.
+ * On-demand host monitoring, scoped to a pi session.
  *
- * A pi process can host several sessions, and every session draws the same
- * host widget. Giving each session its own 30-second probe loop multiplied the
- * TCP and SSH connections by the number of open sessions; against a stock
- * sshd (MaxStartups 10:30:100) that burst was indistinguishable from a
- * connection flood, and some samples were rejected before the handshake.
- *
- * The monitor owns the single refresh loop and broadcasts one snapshot to
- * every subscribed session. It also treats a successful metrics connection as
- * proof that the host is up, so healthy hosts do not need a second probe.
+ * Cards in one session share a query; authenticated samples use only that
+ * session's connection pool.
  */
 
 import { getActiveProfile, getProfiles } from "./config.ts";
+import type { ConnectionPool } from "./clients/ssh-client.ts";
 import { mapWithConcurrency } from "./concurrency.ts";
 import {
   collectHostResources,
   describeHostMetricsError,
-  hostMetricsBackoffMs,
-  isPermanentHostMetricsError,
 } from "./host-metrics.ts";
 import {
   formatCheckedAt,
   initialHostStatuses,
   isAbortError,
-  mergeHostResources,
   probeHosts,
-  reconcileHostStatuses,
   type HostState,
   type HostStatus,
 } from "./host-status.ts";
-import type { SshProfile } from "./types.ts";
 
-const REFRESH_INTERVAL_MS = 30_000;
-const REFRESH_JITTER_MS = 5_000;
-const INITIAL_JITTER_MS = 1_500;
 const PROBE_CONCURRENCY = 2;
 const METRICS_CONCURRENCY = 2;
-/** How often a host without metrics is rechecked by TCP. */
-const PROBE_INTERVAL_MS = 60_000;
 
 export interface HostMonitorSnapshot {
   readonly hosts: ReadonlyArray<HostStatus>;
   readonly activeProfile: string | null;
   readonly checkedAt?: string;
+  readonly busy: boolean;
 }
 
 export interface HostMonitor {
-  /** Register a UI. The listener gets the current snapshot immediately. */
+  /** Register a UI without starting a query. */
   subscribe(listener: (snapshot: HostMonitorSnapshot) => void): () => void;
-  /** Refresh now, coalescing with a refresh that is already running. */
-  refreshNow(options?: { readonly clearPermanentErrors?: boolean }): void;
-  /** Stop timers and in-flight work. The next subscriber starts it again. */
+  /** Query now, sharing any query already in progress. */
+  refreshNow(pool?: ConnectionPool): void;
+  /** Cancel in-flight work. */
   stop(): void;
-}
-
-export interface ShouldProbeOptions {
-  readonly now: number;
-  readonly lastProbeAt?: number;
-  readonly probeIntervalMs?: number;
-}
-
-/**
- * Decide whether a TCP probe adds information this cycle.
- *
- * - A host that is not up needs a probe to recover.
- * - A ready metrics sample already proves reachability.
- * - A transient metrics failure should be retried by SSH, not preceded by a
- *   throwaway TCP connection that can trigger sshd's source penalty.
- * - Permanent metrics failures (auth, host key, unsupported) need an
- *   occasional TCP check so the host still has a reachability signal.
- */
-export function shouldProbeHost(host: HostStatus, options: ShouldProbeOptions): boolean {
-  if (host.state !== "up") return true;
-  if (host.resourceState === "ready") return false;
-  if (host.resourceState === "error" && isPermanentHostMetricsError(host.resourceError ?? "")) {
-    return options.now - (options.lastProbeAt ?? 0) >= (options.probeIntervalMs ?? PROBE_INTERVAL_MS);
-  }
-  return false;
 }
 
 type MetricsResult =
@@ -111,21 +71,18 @@ function createHostMonitor(): HostMonitor {
   const listeners = new Set<(snapshot: HostMonitorSnapshot) => void>();
   let hosts: HostStatus[] = initialHostStatuses(getProfiles());
   let checkedAt: string | undefined;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let startTimer: ReturnType<typeof setTimeout> | null = null;
   let probeAbort: AbortController | null = null;
   let metricsAbort: AbortController | null = null;
   let refreshing = false;
   let refreshAgain = false;
-  let pendingClearPermanent = false;
-  const lastProbeAt = new Map<string, number>();
-  const blockedUntil = new Map<string, number>();
+  let nextPool: ConnectionPool | undefined;
 
   function snapshot(): HostMonitorSnapshot {
     return {
       hosts: [...hosts],
       activeProfile: getActiveProfile(),
       checkedAt,
+      busy: refreshing,
     };
   }
 
@@ -141,38 +98,10 @@ function createHostMonitor(): HostMonitor {
     }
   }
 
-  function pruneState(profiles: Readonly<Record<string, SshProfile>>): void {
-    const names = new Set(Object.keys(profiles));
-    for (const name of lastProbeAt.keys()) {
-      if (!names.has(name)) lastProbeAt.delete(name);
-    }
-    for (const name of blockedUntil.keys()) {
-      if (!names.has(name)) blockedUntil.delete(name);
-    }
-  }
-
-  function clearPermanentErrors(): void {
-    hosts = hosts.map((host) => (
-      host.resourceState === "error"
-      && host.resourceError
-      && isPermanentHostMetricsError(host.resourceError)
-        ? { ...host, resourceState: "loading" as const, resourceError: undefined }
-        : host
-    ));
-  }
-
-  async function refreshResources(): Promise<void> {
-    const now = Date.now();
-    const candidates = hosts.filter((host) => {
-      if (host.state !== "up") return false;
-      if (
-        host.resourceState === "error"
-        && host.resourceError
-        && isPermanentHostMetricsError(host.resourceError)
-      ) return false;
-      if ((blockedUntil.get(host.name) ?? 0) > now) return false;
-      return true;
-    });
+  async function refreshResources(pool?: ConnectionPool): Promise<void> {
+    const candidates = hosts.filter(
+      (host) => host.state === "up" || host.state === "via-jump",
+    );
     if (candidates.length === 0) return;
 
     const candidateNames = new Set(candidates.map((candidate) => candidate.name));
@@ -182,6 +111,7 @@ function createHostMonitor(): HostMonitor {
         : host
     ));
     emit();
+    if (listeners.size === 0) return;
 
     const controller = new AbortController();
     metricsAbort = controller;
@@ -194,6 +124,8 @@ function createHostMonitor(): HostMonitor {
           try {
             const resources = await collectHostResources(candidate.profile, {
               signal: controller.signal,
+              pool,
+              profileName: candidate.name,
             });
             return { name: candidate.name, resources };
           } catch (error) {
@@ -215,13 +147,11 @@ function createHostMonitor(): HostMonitor {
     if (controller.signal.aborted || listeners.size === 0) return;
 
     const byName = new Map(results.map((result) => [result.name, result]));
-    const finishedAt = Date.now();
     hosts = hosts.map((host) => {
       const result = byName.get(host.name);
       if (!result || "aborted" in result) return host;
 
       if ("resources" in result) {
-        blockedUntil.delete(host.name);
         return {
           ...host,
           state: "up" as const,
@@ -231,8 +161,6 @@ function createHostMonitor(): HostMonitor {
         };
       }
 
-      const backoff = hostMetricsBackoffMs(result.error);
-      if (backoff > 0) blockedUntil.set(host.name, finishedAt + backoff);
       return {
         ...host,
         state: result.state ?? host.state,
@@ -244,145 +172,72 @@ function createHostMonitor(): HostMonitor {
     emit();
   }
 
-  async function refreshOnce(): Promise<void> {
+  async function refreshOnce(pool?: ConnectionPool): Promise<void> {
     const profiles = getProfiles();
-    hosts = reconcileHostStatuses(profiles, hosts);
-    // A new or edited endpoint starts from checking and must not inherit the
-    // backoff or probe timestamp of the profile it replaced.
-    for (const host of hosts) {
-      if (host.state === "checking") {
-        lastProbeAt.delete(host.name);
-        blockedUntil.delete(host.name);
-      }
-    }
-    pruneState(profiles);
+    hosts = initialHostStatuses(profiles);
+    checkedAt = undefined;
+    const controller = new AbortController();
+    probeAbort = controller;
     emit();
 
-    const now = Date.now();
-    const probeNames = hosts
-      .filter((host) => shouldProbeHost(host, {
-        now,
-        lastProbeAt: lastProbeAt.get(host.name),
-      }))
-      .map((host) => host.name);
-
-    if (probeNames.length > 0) {
-      const subset: Record<string, SshProfile> = {};
-      for (const name of probeNames) {
-        const profile = profiles[name];
-        if (profile) subset[name] = profile;
-      }
-
-      const controller = new AbortController();
-      probeAbort = controller;
-      try {
-        const next = await probeHosts(subset, {
-          signal: controller.signal,
-          concurrency: PROBE_CONCURRENCY,
-        });
-        if (controller.signal.aborted || listeners.size === 0) return;
-
-        const probedAt = Date.now();
-        for (const name of Object.keys(subset)) lastProbeAt.set(name, probedAt);
-        const byName = new Map(next.map((status) => [status.name, status]));
-        hosts = mergeHostResources(
-          hosts.map((host) => byName.get(host.name) ?? host),
-          hosts,
-        );
-        emit();
-      } catch (error) {
-        if (isAbortError(error) || controller.signal.aborted) return;
-        const names = new Set(probeNames);
-        hosts = hosts.map((host) => (
-          names.has(host.name)
-            ? { ...host, state: "error" as const, detail: "probe failed" }
-            : host
-        ));
-        emit();
-      } finally {
-        if (probeAbort === controller) probeAbort = null;
-      }
+    try {
+      if (controller.signal.aborted || listeners.size === 0) return;
+      const next = await probeHosts(profiles, {
+        signal: controller.signal,
+        concurrency: PROBE_CONCURRENCY,
+      });
+      if (controller.signal.aborted || listeners.size === 0) return;
+      hosts = next.map((host) => ({ ...host, resourceState: "loading" as const }));
+      emit();
+    } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted) return;
+      hosts = hosts.map((host) => ({ ...host, state: "error" as const, detail: "probe failed" }));
+      emit();
+    } finally {
+      if (probeAbort === controller) probeAbort = null;
     }
 
-    await refreshResources();
+    if (controller.signal.aborted || listeners.size === 0) return;
+    await refreshResources(pool);
+    if (listeners.size === 0) return;
     checkedAt = formatCheckedAt(new Date());
-    emit();
   }
 
   async function refresh(): Promise<void> {
     if (listeners.size === 0) return;
-    if (refreshing) {
-      refreshAgain = true;
-      return;
-    }
-
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (startTimer) {
-      clearTimeout(startTimer);
-      startTimer = null;
-    }
-
     refreshing = true;
     try {
       do {
         refreshAgain = false;
-        if (pendingClearPermanent) {
-          pendingClearPermanent = false;
-          clearPermanentErrors();
-        }
-        await refreshOnce();
+        const pool = nextPool;
+        nextPool = undefined;
+        await refreshOnce(pool);
       } while (refreshAgain && listeners.size > 0);
     } catch {
-      /* A background refresh must not escape into the session. */
+      hosts = hosts.map((host) => ({ ...host, state: "error" as const, detail: "query failed" }));
+      checkedAt = formatCheckedAt(new Date());
     } finally {
       refreshing = false;
-      scheduleNext();
+      emit();
     }
-  }
-
-  function scheduleNext(): void {
-    if (listeners.size === 0 || timer !== null) return;
-    const delay = REFRESH_INTERVAL_MS + Math.floor(Math.random() * REFRESH_JITTER_MS);
-    timer = setTimeout(() => {
-      timer = null;
-      void refresh();
-    }, delay);
-    timer.unref?.();
-  }
-
-  function start(): void {
-    if (listeners.size === 0 || timer !== null || startTimer !== null || refreshing) return;
-    const delay = Math.floor(Math.random() * INITIAL_JITTER_MS);
-    startTimer = setTimeout(() => {
-      startTimer = null;
-      void refresh();
-    }, delay);
-    startTimer.unref?.();
   }
 
   function stop(): void {
-    if (timer) clearTimeout(timer);
-    if (startTimer) clearTimeout(startTimer);
-    timer = null;
-    startTimer = null;
     probeAbort?.abort();
-    probeAbort = null;
     metricsAbort?.abort();
-    metricsAbort = null;
-    refreshing = false;
     refreshAgain = false;
-    pendingClearPermanent = false;
+    nextPool = undefined;
   }
 
-  function refreshNow(options: { readonly clearPermanentErrors?: boolean } = {}): void {
-    if (options.clearPermanentErrors) pendingClearPermanent = true;
+  function refreshNow(pool?: ConnectionPool): void {
     if (refreshing) {
-      refreshAgain = true;
+      if (probeAbort?.signal.aborted || metricsAbort?.signal.aborted) {
+        refreshAgain = true;
+        nextPool = pool;
+      }
       return;
     }
+    nextPool = pool;
     void refresh();
   }
 
@@ -394,7 +249,6 @@ function createHostMonitor(): HostMonitor {
       } catch {
         /* ignore a broken first paint */
       }
-      if (listeners.size === 1) start();
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) stop();
@@ -405,19 +259,29 @@ function createHostMonitor(): HostMonitor {
   };
 }
 
-/**
- * Pi may evaluate this module once per cwd (jiti moduleCache is disabled), so
- * a module-level variable is not enough. The process global is shared by every
- * evaluated copy and keeps one refresh loop for the whole node process.
- */
-const MONITOR_KEY = Symbol.for("pi-ssh-console.host-monitor.v1");
+/** Keep the same session monitor when jiti evaluates this module more than once. */
+const MONITOR_KEY = Symbol.for("pi-ssh-console.host-monitor.v4");
 
-/** The process-wide monitor shared by every session's widget. */
-export function getHostMonitor(): HostMonitor {
+interface MonitorRegistry {
+  readonly sessions: WeakMap<object, HostMonitor>;
+  default?: HostMonitor;
+}
+
+export function getHostMonitor(owner?: object): HostMonitor {
   const store = globalThis as typeof globalThis & { [key: symbol]: unknown };
-  const existing = store[MONITOR_KEY] as HostMonitor | undefined;
-  if (existing) return existing;
-  const monitor = createHostMonitor();
-  store[MONITOR_KEY] = monitor;
+  let registry = store[MONITOR_KEY] as MonitorRegistry | undefined;
+  if (!registry) {
+    registry = { sessions: new WeakMap() };
+    store[MONITOR_KEY] = registry;
+  }
+  if (!owner) {
+    registry.default ??= createHostMonitor();
+    return registry.default;
+  }
+  let monitor = registry.sessions.get(owner);
+  if (!monitor) {
+    monitor = createHostMonitor();
+    registry.sessions.set(owner, monitor);
+  }
   return monitor;
 }

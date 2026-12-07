@@ -7,7 +7,7 @@
  * replace the user's credentials or trust a new host key on its own.
  */
 
-import { execCommand, withConnection } from "./clients/ssh-client.ts";
+import { execCommand, withConnection, type ConnectionPool } from "./clients/ssh-client.ts";
 import type { HostResources, SshProfile } from "./types.ts";
 import {
   HostKeyChangedError,
@@ -34,6 +34,8 @@ const RESOURCE_COMMAND = [
 export interface HostMetricsOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly pool?: ConnectionPool;
+  readonly profileName?: string;
 }
 
 function numberValue(values: ReadonlyMap<string, number>, key: string): number {
@@ -102,13 +104,13 @@ export async function collectHostResources(
     : timeoutController.signal;
 
   try {
-    return await withConnection(profile, { signal }, async (connection) => {
+    return await withConnection(profile, { signal, profileName: options.profileName }, async (connection) => {
       const result = await execCommand(connection, RESOURCE_COMMAND, { timeoutMs, signal });
       if (result.code !== 0) {
         throw new Error(result.stderr.trim() || `Metrics command exited with code ${result.code}.`);
       }
       return parseHostMetrics(result.stdout);
-    });
+    }, options.pool);
   } catch (error) {
     if (timedOut && !options.signal?.aborted) {
       throw new Error("metrics timeout");

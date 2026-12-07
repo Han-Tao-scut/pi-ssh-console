@@ -4,14 +4,14 @@
 
 import { Type } from "typebox";
 import { resolveForConnection, withNote } from "./shared.ts";
-import { execCommand, withConnection } from "../clients/ssh-client.ts";
+import { execCommand, withConnection, type ConnectionPool } from "../clients/ssh-client.ts";
 import { formatExecResult } from "../formatting/formatters.ts";
 
 export const SshExecTool = {
   name: "ssh_exec",
   label: "SSH Run Command",
   description:
-    "Run a shell command on the configured remote host and return its output and exit code. The connection is opened for this command and closed again. Commands run non-interactively, so anything that expects input or a TTY (sudo with a password prompt, an editor, top) will hang until the timeout.",
+    "Run a shell command on the configured remote host and return its output and exit code. Authenticated connections may be reused within the current session; each command runs separately without a TTY, so interactive commands may hang until timeout.",
   parameters: Type.Object({
     command: Type.String({ description: "The command line to run on the remote host." }),
     cwd: Type.Optional(
@@ -42,24 +42,27 @@ export const SshExecTool = {
       acceptNewHostKey?: boolean;
     },
     signal: AbortSignal,
+    pool?: ConnectionPool,
   ) {
     if (!params.command?.trim()) throw new Error("command must not be empty.");
 
     const { name, profile, note } = await resolveForConnection(params.profile, {
       acceptNewHostKey: params.acceptNewHostKey,
       signal,
+      pool,
     });
     const timeoutMs = Math.min(Math.max(params.timeoutSeconds ?? 120, 1), 3600) * 1000;
 
     const result = await withConnection(
       profile,
-      { signal, acceptNewHostKey: params.acceptNewHostKey },
+      { signal, acceptNewHostKey: params.acceptNewHostKey, profileName: name },
       (connection) =>
         execCommand(connection, params.command, {
           cwd: params.cwd,
           timeoutMs,
           signal,
         }),
+      pool,
     );
 
     return {

@@ -16,6 +16,7 @@ import * as path from "node:path";
 import ssh2 from "ssh2";
 import type { AuthorizeResult, SshProfile } from "./types.ts";
 import { execCommand, shellQuote, withConnection } from "./clients/ssh-client.ts";
+import type { ConnectionPool } from "./clients/ssh-client.ts";
 import { expandPath, updateProfile } from "./config.ts";
 import {
   defaultKeyComment,
@@ -42,6 +43,7 @@ export interface AuthorizeOptions {
    */
   readonly authorizedKeysPath?: string;
   readonly signal?: AbortSignal;
+  readonly pool?: ConnectionPool;
 }
 
 /** Dirname on the remote host, which is POSIX regardless of our platform. */
@@ -186,6 +188,9 @@ export async function installPublicKey(
  */
 export async function authorizeKey(options: AuthorizeOptions): Promise<AuthorizeResult> {
   const { profile, profileName } = options;
+  if (profile.totpSecretFile) {
+    throw new Error("ssh_authorize cannot safely switch a TOTP profile to key-only authentication. Clear TOTP only if the server allows key-only login.");
+  }
   const comment = options.comment ?? defaultKeyComment(profile.user, profile.host);
   const keyPath = options.keyPath ?? defaultKeyPath(profileName);
 
@@ -193,7 +198,7 @@ export async function authorizeKey(options: AuthorizeOptions): Promise<Authorize
 
   // The first connection deliberately does not use the new key: it is not on
   // the host yet, and falling back would hide a broken password.
-  const only = profile.password ? "password" : undefined;
+  const only = profile.password || profile.passwordFile ? "password" : undefined;
   const { path: authorizedKeysPath, installed } = await withConnection(
     profile,
     { signal: options.signal, acceptNewHostKey: options.acceptNewHostKey, only },
@@ -202,6 +207,7 @@ export async function authorizeKey(options: AuthorizeOptions): Promise<Authorize
         signal: options.signal,
         authorizedKeysPath: options.authorizedKeysPath,
       }),
+    options.pool,
   );
 
   // Record the key before verifying, so a failed verification still leaves a
@@ -214,6 +220,7 @@ export async function authorizeKey(options: AuthorizeOptions): Promise<Authorize
       { ...profile, privateKeyPath: local.privateKeyPath },
       { signal: options.signal, only: "key" },
       async () => undefined,
+      options.pool,
     );
     verified = true;
   } catch {
@@ -222,7 +229,7 @@ export async function authorizeKey(options: AuthorizeOptions): Promise<Authorize
 
   // Only give up the password once the key is proven, and only on request.
   if (verified && options.removePassword) {
-    updateProfile(profileName, { password: undefined });
+    updateProfile(profileName, { password: undefined, passwordFile: undefined });
   }
 
   return {

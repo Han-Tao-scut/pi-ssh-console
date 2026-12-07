@@ -22,11 +22,15 @@ place. That is worth surfacing rather than glossing over: it means the host
 refused key authentication, and the password is still on disk.
 
 `autoKey: false` on `ssh_setup` turns the automatic switch off for hosts where
-it is not wanted.
+it is not wanted. TOTP profiles never upgrade automatically, and
+`ssh_authorize` refuses them because key-only verification cannot establish
+that their TOTP login will keep working.
 
 ## Doing it by hand
 
-1. `ssh_setup` with host, user and the password.
+1. `ssh_setup` with host, user and no password argument. Pi prompts for the
+   password interactively, so the value never enters the tool call or model
+   conversation.
 2. `ssh_authorize` on that profile.
 
 `ssh_authorize` does what `ssh-copy-id` does: it generates an ed25519 key if
@@ -37,7 +41,22 @@ key** to prove it works before claiming success.
 
 Report the fingerprint and whether verification succeeded. If it did not, say
 so plainly - the key is installed but something is rejecting it, and the
-password is still there as a fallback.
+password is still there as a fallback. Never ask the user to type a password,
+passphrase or TOTP seed into chat or directly into a tool argument; the setup
+and profile tools open a dedicated interactive prompt for secrets.
+
+## Keeping the password out of the config
+
+Some hosts cannot move to a key: a server with `PubkeyAuthentication no`, or
+one that requires a password plus a one-time code. For those, `ssh_setup`
+with `passwordFile` (and `totpSecretFile` when needed) stores the password in
+a private file the user names, `~/.ssh/<host>.passwd` say, and records only
+the path in the profile. The file gets the same owner-only check as a TOTP
+seed, and `ssh_doctor` reports a loose mode. Say what this does and does not
+buy: the password no longer appears when something reads `ssh-config.json`,
+but a model that can read arbitrary files as the same user can still open the
+password file. If the user wants that stronger guarantee, the password stays
+with them and the host is not configured here at all.
 
 ## What has to be installed
 

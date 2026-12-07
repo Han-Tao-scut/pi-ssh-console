@@ -13,10 +13,17 @@ export interface SshProfile {
   readonly user: string;
   /** Password auth. Stored in plaintext, so the file is 0600. */
   readonly password?: string;
+  /**
+   * Local file holding this host's password (mode 0600), as an alternative
+   * to `password` so the config holds only a path. Mutually exclusive with it.
+   */
+  readonly passwordFile?: string;
   /** Path to a private key on this machine. The key itself is not copied. */
   readonly privateKeyPath?: string;
   /** Passphrase for that key, when it has one. */
   readonly passphrase?: string;
+  /** Local file containing this host's TOTP secret or otpauth URI. */
+  readonly totpSecretFile?: string;
   /** Override the known_hosts file for this profile. */
   readonly knownHostsFile?: string;
   /**
@@ -32,6 +39,12 @@ export interface SshProfile {
   readonly autoKey?: boolean;
   /** Named port forwards that ssh_tunnel can start by name. */
   readonly tunnels?: Record<string, TunnelDefinition>;
+  /**
+   * Name of another profile to connect through first (jump host, ssh -J).
+   * The connection to this host is opened on the jump host, so its name is
+   * resolved there and private network names work.
+   */
+  readonly jump?: string;
 }
 
 /** A tunnel that is currently running. */
@@ -148,9 +161,14 @@ export interface SetupParams {
   readonly host: string;
   readonly user: string;
   readonly port?: number;
+  /** Internal direct-call path only; never exposed in the tool schema. */
   readonly password?: string;
+  readonly passwordFile?: string;
   readonly privateKeyPath?: string;
+  /** Internal direct-call path only; never exposed in the tool schema. */
   readonly passphrase?: string;
+  readonly totpSecretFile?: string;
+  readonly jumpProfile?: string;
   readonly strictHostKey?: boolean;
   readonly autoKey?: boolean;
 }
@@ -159,7 +177,7 @@ export interface SetupParams {
 
 export class SshNotConfiguredError extends Error {
   constructor() {
-    super("No SSH host configured. Use the ssh_setup tool first (host, user, and a password or key).");
+    super("No SSH host configured. Use the ssh_setup tool first (host, user, and a key path or interactive password).");
     this.name = "SshNotConfiguredError";
   }
 }

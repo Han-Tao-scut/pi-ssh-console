@@ -34,6 +34,8 @@ export function describeAuth(profile: SshProfile): string {
   const methods: string[] = [];
   if (profile.privateKeyPath) methods.push(`key ${profile.privateKeyPath}`);
   if (profile.password) methods.push("password (stored)");
+  if (profile.passwordFile) methods.push(`password file ${profile.passwordFile}`);
+  if (profile.totpSecretFile) methods.push("TOTP");
   return methods.length > 0 ? methods.join(", ") : "none configured";
 }
 
@@ -43,7 +45,7 @@ export function formatProfileStatus(
 ): string {
   const names = Object.keys(profiles);
   if (names.length === 0) {
-    return "No SSH hosts configured. Use ssh_setup with a host, user, and a password or key path.";
+    return "No SSH hosts configured. Use ssh_setup with a host, user, and a key path or interactive password.";
   }
 
   const lines: string[] = [];
@@ -53,6 +55,7 @@ export function formatProfileStatus(
     const port = profile.port === 22 ? "" : `:${profile.port}`;
     lines.push(`${marker} ${name}: ${profile.user}@${profile.host}${port}`);
     lines.push(`    auth: ${describeAuth(profile)}`);
+    if (profile.jump) lines.push(`    via: ${profile.jump}`);
     if (profile.strictHostKey === false) {
       lines.push("    host key checking is OFF for this profile");
     }

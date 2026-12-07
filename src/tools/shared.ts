@@ -9,6 +9,7 @@
 
 import { resolveProfile } from "../config.ts";
 import { ensureKeyAuthentication } from "../auto-key.ts";
+import type { ConnectionPool } from "../clients/ssh-client.ts";
 import type { SshProfile } from "../types.ts";
 
 export interface ConnectionContext {
@@ -20,7 +21,7 @@ export interface ConnectionContext {
 
 export async function resolveForConnection(
   profileName: string | undefined,
-  options: { acceptNewHostKey?: boolean; signal?: AbortSignal } = {},
+  options: { acceptNewHostKey?: boolean; signal?: AbortSignal; pool?: ConnectionPool } = {},
 ): Promise<ConnectionContext> {
   const { name, profile } = resolveProfile(profileName);
   const outcome = await ensureKeyAuthentication(name, profile, options);

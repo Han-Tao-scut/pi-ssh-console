@@ -1,177 +1,276 @@
 # pi-ssh-console
 
-SSH client extension for the [pi coding agent](https://github.com/earendil-works/pi), with a live overview of configured hosts, CPU/memory use, and running tunnels.
+[![npm version](https://img.shields.io/npm/v/pi-ssh-console.svg)](https://www.npmjs.com/package/pi-ssh-console)
+[![license](https://img.shields.io/npm/l/pi-ssh-console.svg)](LICENSE)
+[![node](https://img.shields.io/node/v/pi-ssh-console.svg)](package.json)
 
-`pi-ssh-console` is a fork of [`pi-ssh`](https://github.com/patimweb-agents/pi-ssh). The SSH tools, `/ssh` commands and skills are unchanged. The product change is the widget and footer summary: it now shows the configured hosts, their resolved addresses, TCP reachability and Linux CPU/memory readings, alongside the existing tunnel list.
+SSH client for the [pi coding agent](https://github.com/earendil-works/pi): run commands, move files, keep tunnels, and inspect hosts from the terminal or from a live card in Pi Web.
 
-**Nothing has to be installed.** No `ssh`, no `ssh-keygen`, no `ssh-copy-id`. The SSH protocol comes from [ssh2](https://github.com/mscdex/ssh2), a pure JavaScript implementation, and keys are generated with Node's own crypto. Windows, macOS and Linux behave identically.
+Version 2.0 adds the Pi Web SSH console, password and TOTP login, jump hosts, and automatic reclamation of idle connections. Existing profiles and tool names from 1.x continue to work.
 
-## Installation
+![SSH console card in Pi Web](https://raw.githubusercontent.com/Han-Tao-scut/pi-ssh-console/main/docs/pi-web-ssh-card.png)
+
+_Screenshot uses demo hosts only; no real infrastructure, public IP, keys or TOTP seed is shown._
+
+## What is new in 2.0
+
+| Area | What changed |
+|------|--------------|
+| Pi Web | `/ssh-status` opens a responsive right-panel card with host health, CPU/memory meters, pooled connections and running tunnels. |
+| Authentication | Public key, password, password file, TOTP, and password + TOTP through SSH `keyboard-interactive`. |
+| Jump hosts | A profile can connect through another profile. The jump connection is pooled and shared by commands, SFTP, status checks and tunnels. |
+| Connection lifecycle | Authenticated connections are reused within a pi session and closed after **3 minutes idle**. The card shows a live countdown for each idle connection. |
+
+Nothing external is required: SSH comes from [ssh2](https://github.com/mscdex/ssh2), keys are generated with Node's crypto, and no `ssh`, `ssh-keygen`, `ssh-copy-id` or `nc` binary is spawned. Windows, macOS and Linux use the same code path.
+
+## Install
 
 ```bash
-# Install from npm
 pi install npm:pi-ssh-console
-
 ```
 
-`pi-ssh-console` replaces `pi-ssh`. Do not keep both loaded for the same session: they register the same tool and command names. To switch an existing installation:
+Restart the pi session or run the package reload command if your pi version does not reload extensions automatically.
+
+`pi-ssh-console` is a fork of [`pi-ssh`](https://github.com/patimweb-agents/pi-ssh). It registers the same tool and command names, so do not keep both loaded in one session. To switch:
 
 ```bash
 pi remove npm:@patimweb/pi-ssh
 pi install npm:pi-ssh-console
 ```
 
-## Host overview
+Pi Web 0.21.0 or newer is needed for the card. Older Pi Web versions and the terminal use the text view.
 
-The extension displays one `pi-ssh` widget above the editor. Click it in Pi Web, or expand it in the terminal, to see every configured profile. The active profile is marked with `▸` and highlighted.
+## Quick start
+
+```yaml
+ssh_setup:
+  name: lab
+  host: lab.example.com
+  user: littlepenguin
+```
+
+```yaml
+ssh_authorize:
+  profile: lab
+```
+
+`ssh_authorize` generates a key if needed, installs its public key, then opens a second key-only connection to prove that passwordless login works. Running it twice is safe: an existing key is reused and appended only once.
+
+Now run a command or open the console:
+
+```yaml
+ssh_exec:
+  profile: lab
+  command: uname -a
+```
 
 ```text
-SSH  ● 3/4 up  active seoul  updated 14:32:05
-────────────────────────────────────────────────────────────
-● ▸ seoul          deploy@10.126.126.3:22      up 1 ms  key
-    8 threads · 15.5 GiB RAM · CPU 23% · MEM 41%
-●   DnaShenzhen    dna-storage@10.126.126.4:22  up 2 ms  key
-    32 threads · 62.7 GiB RAM · CPU 8% · MEM 64%
-●   aliyun-wuhan   deploy@10.126.126.8:22      up 3 ms  key
-    2 threads · 1.7 GiB RAM · CPU 2% · MEM 34%
-○   pz             deploy@172.19.199.3:22      timeout  key
-
-Tunnels  ● 1 open
-────────────────────────────────────────────────────────────
-● staging/db  127.0.0.1:5432 → db.internal:5432  3 conns
+/ssh-status
 ```
 
-Pi Web and the terminal render ANSI styling: reachable hosts are green, failures are red, checking hosts are yellow, and secondary metadata is dim. CPU and memory percentages are green below 70%, yellow from 70% to 89%, and red at 90% or above. The latency is a DNS lookup followed by a TCP connection to the configured SSH port; it does not authenticate. The CPU/memory line is a separate authenticated SSH command. It reads two `/proc/stat` samples one second apart, `/proc/meminfo`, and the logical CPU count. It does not run auto-key, so a passive refresh never replaces a password with a key. It follows the profile's normal host-key policy and is Linux-only; other systems show `metrics unavailable: unsupported`. The display refreshes when a tool call finishes and every 30 seconds while the session is open. The refresh loop is shared by every session in the same pi process, so extra tabs do not multiply the network connections; probes run two at a time, and a successful metrics connection is used as the reachability signal while it is fresh. A server that rejects the connection before the handshake is shown as `metrics unavailable: handshake` and is retried after a backoff instead of every 30 seconds.
+In the pi terminal, `/ssh-status` opens a text view: `r` refreshes and `Esc` closes. In Pi Web it opens the card shown above.
 
-## Quick Start
+## Pi Web card
 
-```
+![Pi Web with the SSH console in the right panel](https://raw.githubusercontent.com/Han-Tao-scut/pi-ssh-console/main/docs/pi-web-overview.png)
+
+Run `/ssh-status` in an interactive Pi Web session. The card opens in a right-panel tab, so the conversation and the SSH console remain usable side by side.
+
+The card has three sections:
+
+- **Hosts** — endpoint, authentication method, reachability, latency, jump-host badge, and Linux CPU/memory readings. Resource meters turn amber at 70% and red at 90%.
+- **Connections** — authenticated clients currently owned by this pi session, grouped by profile and endpoint. A profile with several clients is marked `×N`. Idle clients show a live `idle m:ss` countdown; clients doing work show `in use`; tunnel-owned clients show `held`.
+- **Tunnels** — running local and remote forwards, their actual listening address, destination, direction and lifetime.
+
+Select **Refresh** to query again. There is no periodic background polling: opening the card or refreshing starts a query. Host probes and resource samples are shared within the session, with at most two concurrent probes.
+
+Resource sampling reads `/proc/stat`, `/proc/meminfo` and `nproc` on the remote host, so it is Linux-only. Other systems still show reachability and report CPU/memory as unavailable. The card never receives passwords, passphrases, private-key paths or TOTP seeds. Pi Web limits card data to 64 KiB; if an unusually large overview exceeds that, the card reports the limit and the terminal view remains available.
+
+## Authentication
+
+A profile can use any of these methods, or a combination where the server supports it:
+
+```yaml
+# Private key
 ssh_setup:
-  name: staging
-  host: staging.example.com
-  user: deploy
-  password: <password>
+  name: lab
+  host: lab.example.com
+  user: littlepenguin
+  privateKeyPath: ~/.ssh/id_ed25519
 
-ssh_authorize          # generates a key, installs it, verifies passwordless login
+# Password: pi asks interactively on first use
+ssh_setup:
+  name: nas
+  host: nas.example.com
+  user: littlepenguin
 
-ssh_exec:
-  command: systemctl status nginx --no-pager
+# Password kept in a separate private file
+ssh_setup:
+  name: nas
+  host: nas.example.com
+  user: littlepenguin
+  passwordFile: ~/.ssh/nas.passwd
+
+# Password + TOTP
+ssh_setup:
+  name: secure
+  host: secure.example.com
+  user: littlepenguin
+  passwordFile: ~/.ssh/secure.passwd
+  totpSecretFile: ~/.ssh/secure.totp
 ```
 
-The password is only used once. On the **first connection** the extension installs a key on the host and removes the password from the config — see below.
+### Password
 
-## The password is not kept
+Passwords are never accepted as tool arguments. When a profile needs one, Pi opens an interactive dialog; the value goes directly to the extension and `ssh2`, not into the model conversation or tool result.
 
-A password in a config file stays there for as long as the profile does. So the first time a password-only profile is actually used — the first `ssh_exec`, `ssh_list`, tunnel, anything that connects — the extension:
+By default the password is stored in `~/.pi/ssh-config.json`, which is written with mode `0600`. Pass `passwordFile` to keep it out of the config entirely: the file is written privately and the config stores only its path. The whole file is the password except for one trailing newline.
 
-1. generates an ed25519 key,
-2. installs its public key in the remote `~/.ssh/authorized_keys`,
-3. opens a second connection using **only** the key to prove it works,
-4. writes the key path into the profile and **deletes the stored password**,
-5. and then does what you actually asked for.
+For a password-only profile whose password is stored in the config (not `passwordFile`) and that has no TOTP, the first connection can replace the password with a generated key:
 
-The tool output says so when this happened, including the fingerprint and where the key was written.
+1. Generate an ed25519 key.
+2. Install its public key in the remote `~/.ssh/authorized_keys`.
+3. Verify a second connection using only the key.
+4. Write the key path into the profile and delete the stored password.
+5. Continue with the operation you asked for.
 
-If the upgrade fails — a host with `PubkeyAuthentication no`, an unwritable home directory — the password is kept and the work continues, with the reason in the output. The upgrade is attempted, not enforced: a server that refuses keys would otherwise become unusable.
+The upgrade is attempted, not enforced. If the server refuses keys or the home directory is not writable, the password stays and the connection continues with a note in the result. Set `autoKey: false` to keep using a password. Profiles that use `passwordFile` or TOTP do not auto-upgrade; `ssh_authorize` can still perform the switch by hand for a non-TOTP profile.
 
-To keep using a password, set `autoKey: false` in `ssh_setup`. `ssh_authorize` then remains available to do the switch by hand.
+### TOTP
+
+TOTP is for servers that request a time-based code through SSH `keyboard-interactive`. Put the authenticator's `otpauth://totp/...` URI, or its Base32 seed, in a private file:
+
+```text
+~/.ssh/secure.totp
+```
+
+On POSIX the file must be owned by the current user and must not be group- or world-readable, for example `chmod 600 ~/.ssh/secure.totp`. On Windows, restrict the ACL to the current user; the extension does not verify Windows ACLs.
+
+Attach it to a profile:
+
+```yaml
+ssh_profile:
+  action: totp
+  name: secure
+  totpSecretFile: ~/.ssh/secure.totp
+```
+
+`ssh2` submits the password and the current code through `keyboard-interactive`. The code is generated in-process by [`otpauth`](https://www.npmjs.com/package/otpauth) and is not placed in a command, environment variable or tool result. A server that requests the password and code in one round is supported; a server that requests only the code after accepting a key is supported too.
+
+`ssh_totp` checks local generation and remaining validity without returning the code:
+
+```yaml
+ssh_totp:
+  profile: secure
+```
+
+It does not connect, validate clock synchronization or prove that the server accepts the code. The next real SSH connection generates a fresh code. Keep the local clock synchronized.
+
+Configuring TOTP disables automatic key installation for that profile: a key-only test cannot establish that TOTP will keep working. `ssh_authorize` also refuses TOTP profiles. To remove TOTP configuration, use `ssh_profile` with `action: clear-totp`; the secret file itself is not deleted.
+
+### Changing credentials
+
+Passwords, key passphrases and password-file locations can be changed without putting the secret into the model conversation:
+
+```yaml
+ssh_profile:
+  action: password       # password, clear-password, passphrase, clear-passphrase
+  name: secure
+```
+
+Use `action: password-file` to move a profile to a private password file, or `action: password` to set a password interactively. The full action list is `list`, `use`, `delete`, `totp`, `clear-totp`, `password`, `password-file`, `clear-password`, `passphrase`, and `clear-passphrase`.
+
+The TUI masks password entry. Some RPC clients, including clients using the extension UI protocol, receive a generic `input` request because that protocol has no secret-input flag. The value still does not enter the model conversation, but client-side masking depends on that client.
+
+## Jump hosts
+
+Point a profile at another configured profile:
+
+```yaml
+ssh_setup:
+  name: bastion
+  host: bastion.example.com
+  user: littlepenguin
+  privateKeyPath: ~/.ssh/id_ed25519
+
+ssh_setup:
+  name: gpu
+  host: gpu.cluster.internal
+  user: littlepenguin
+  jumpProfile: bastion
+```
+
+The target hostname is resolved **on the bastion**, so private DNS names and addresses that only exist inside the network work. Each hop checks its own host key against `known_hosts`.
+
+A jump chain can be more than one hop: the bastion profile may itself have a `jump` setting. Cycles are detected and rejected with an error instead of retrying forever.
+
+The jump connection is authenticated once and pooled. Commands on the bastion, commands through it, SFTP through it and tunnels through it share the same authenticated hop, so a password or TOTP code is spent only once. The target connection still owns its own channel over that hop. The card marks such hosts with `Jump on <profile>`.
+
+In the JSON config the field is `jump`, while the `ssh_setup` parameter is `jumpProfile`:
+
+```json
+{
+  "profiles": {
+    "gpu": {
+      "host": "gpu.cluster.internal",
+      "port": 22,
+      "user": "littlepenguin",
+      "privateKeyPath": "/home/littlepenguin/.ssh/id_ed25519",
+      "jump": "bastion"
+    }
+  }
+}
+```
+
+## Connections and idle reclamation
+
+Authenticated connections are pooled per pi session and reused for `ssh_exec`, `ssh_list`, `ssh_upload`, `ssh_download`, `ssh_status` and resource sampling. This works for key, password and TOTP authentication, and for jump hosts.
+
+A pooled connection becomes idle when no operation or dependent channel needs it. After **180 seconds (3 minutes)** without activity it is closed automatically. The next tool call simply authenticates again and reuses the new connection. A password or TOTP prompt may therefore appear again after a long pause.
+
+The card shows the exact deadline as a live `idle m:ss` countdown. `in use` means a call is active; `held` means a tunnel or a dependent target owns the connection. Active, held and tunnel-owned connections are not reaped. The shared jump hop stays open while a target or tunnel still depends on it.
+
+Ending the pi session closes its connection pool and all running tunnels. Tunnels that outlive their tool call keep their target connection open until stopped, expired or disconnected.
 
 ## Tools
 
 | Tool | Description |
 |------|-------------|
-| `ssh_setup` | Store a host: address, user, and a password or key path. |
-| `ssh_status` | List configured hosts and how each authenticates; optionally test a connection. |
-| `ssh_profile` | List, switch, or delete hosts. |
-| `ssh_exec` | Run a command and return its output and exit code. |
+| `ssh_setup` | Store a host and non-secret routing data. Passwords and key passphrases are requested interactively; TOTP and password files are referenced by path. |
+| `ssh_status` | List hosts and authentication methods; optionally test a connection. |
+| `ssh_profile` | List, switch, delete, configure TOTP or a password file, and change passwords or passphrases interactively. |
+| `ssh_totp` | Check local TOTP generation and remaining validity without returning the code. |
+| `ssh_exec` | Run a command and return stdout, stderr and exit code. |
 | `ssh_list` | List a remote directory with sizes, permissions and dates over SFTP. |
 | `ssh_upload` | Copy a file to the remote host. |
 | `ssh_download` | Copy a file from the remote host. |
 | `ssh_keygen` | Create an ed25519 key pair in process. |
-| `ssh_authorize` | Install a key on a host and stop needing the password. |
-| `ssh_doctor` | Report what this machine can do and what needs fixing. |
-| `ssh_tunnel` | Open, close and list port forwards, and store named ones in a profile. |
+| `ssh_authorize` | Install a key and verify passwordless login. |
+| `ssh_doctor` | Report local capabilities, permissions and anything that needs fixing. |
+| `ssh_tunnel` | Open, close and list port forwards, and store named forwards in a profile. |
 
-### Passwordless login
+## Tunnels
 
-`ssh_authorize` is `ssh-copy-id` without the binary:
-
-```yaml
-ssh_authorize:
-  # profile: staging          # defaults to the active one
-  # keyPath: ~/.ssh/id_ed25519_pi_staging
-  # removePassword: true      # only after verification succeeds
-  # authorizedKeysPath: /custom/authorized_keys
-```
-
-It generates a key if the profile has none, appends the public key to the remote `~/.ssh/authorized_keys` with the permissions sshd requires, points the profile at the key, and then opens a **second connection using only the key** to prove it works before reporting success. Running it twice is safe: the key is appended only once.
-
-An existing key at the target path is reused, never overwritten — overwriting would invalidate every other host that already trusts it.
-
-### Running commands
-
-```yaml
-ssh_exec:
-  command: journalctl -u api --since "1 hour ago" --no-pager
-  # cwd: /srv/app
-  # timeoutSeconds: 120
-```
-
-Each call opens a connection, runs one command, and closes it. There is no persistent shell, so `cd` does not carry over — use `cwd` or chain with `&&`. There is also no TTY: anything interactive (a `sudo` password prompt, `top`, an editor) will hang until the timeout.
-
-Output is capped at 200,000 characters per stream and marked as truncated rather than silently cut.
-
-### Files
-
-```yaml
-ssh_list:     { path: /var/log }
-ssh_download: { remotePath: /var/log/app.log, localPath: ./logs/app.log }
-ssh_upload:   { localPath: ./dist/app.tar.gz, remotePath: /tmp/app.tar.gz }
-```
-
-Missing local directories are created on download. Prefer these over `cat` through `ssh_exec`: SFTP handles binary content and does not push the file through the model.
-
-### Tunnels
-
-A tunnel is the one thing here that keeps running after its tool call returns — that is what a tunnel is for. It stays up until it is stopped, its time limit expires, or the pi session ends, at which point all of them are closed.
-
-There are two directions, and the difference is whose machine each side refers to:
+A tunnel keeps running after its tool call returns. It ends when stopped, when `durationSeconds` expires, when the SSH connection drops, or when the pi session ends.
 
 | Kind | Who listens | Who reaches the destination | OpenSSH equivalent |
 |------|-------------|-----------------------------|--------------------|
 | `local` | this machine, on `bind:listenPort` | the server, to `destHost:destPort` | `ssh -L` |
 | `remote` | the server, on `bind:listenPort` | this machine, to `destHost:destPort` | `ssh -R` |
 
-**Local** is the common case: reach a database, admin interface or internal service that only the server can see.
-
 ```yaml
 ssh_tunnel:
   action: start
   name: db
+  profile: lab
   kind: local
   listenPort: 5432          # 0 picks a free port
   destHost: db.internal     # resolved from the server
   destPort: 5432
-  # durationSeconds: 3600   # close automatically after an hour
+  # durationSeconds: 3600
 ```
 
-Then connect to `127.0.0.1:5432` on this machine as if the database were local.
-
-**Remote** goes the other way: make something running here reachable from the server.
-
-```yaml
-ssh_tunnel:
-  action: start
-  name: preview
-  kind: remote
-  listenPort: 8080          # the server listens on this
-  destHost: 127.0.0.1       # resolved from this machine
-  destPort: 3000
-```
-
-#### Named tunnels in the profile
-
-Rather than repeating ports, store a tunnel under a name and start it by that name later. Definitions live in the profile in `~/.pi/ssh-config.json`.
+Named forwards can be stored in a profile:
 
 ```yaml
 ssh_tunnel:
@@ -181,164 +280,88 @@ ssh_tunnel:
   listenPort: 5432
   destHost: db.internal
   destPort: 5432
-  description: production database, read replica
+  description: read replica
 ```
 
 ```yaml
-ssh_tunnel: { action: start, name: db }     # everything else comes from the profile
-ssh_tunnel: { action: stop,  name: db }
-ssh_tunnel: { action: forget, name: db }    # remove the definition
+ssh_tunnel: { action: start, name: db }
+ssh_tunnel: { action: stop, name: db }
+ssh_tunnel: { action: forget, name: db }
 ```
 
-The stored form is plain JSON, so it can be written by hand too:
+`bind` defaults to `127.0.0.1`. Setting it to `0.0.0.0` publishes the forwarded service to the whole network. A remote tunnel binding to anything other than loopback also needs `GatewayPorts yes` in the server's `sshd_config`.
 
-```json
-{
-  "profiles": {
-    "staging": {
-      "host": "staging.example.com",
-      "port": 22,
-      "user": "deploy",
-      "privateKeyPath": "/home/pat/.ssh/id_ed25519_pi_staging",
-      "tunnels": {
-        "db": {
-          "kind": "local",
-          "listenPort": 5432,
-          "bind": "127.0.0.1",
-          "destHost": "db.internal",
-          "destPort": 5432,
-          "description": "production database, read replica"
-        },
-        "preview": {
-          "kind": "remote",
-          "listenPort": 8080,
-          "destHost": "127.0.0.1",
-          "destPort": 3000
-        }
-      }
-    }
-  },
-  "activeProfile": "staging"
-}
-```
-
-| Field | Meaning |
-|-------|---------|
-| `kind` | `local` or `remote`, per the table above. |
-| `listenPort` | Port the tunnel accepts connections on. `0` picks a free one. |
-| `bind` | Interface that port binds to. Defaults to `127.0.0.1`. |
-| `destHost` / `destPort` | Where traffic is delivered. |
-| `description` | Free text, shown in listings. |
-
-#### Always visible while it is open
-
-An open tunnel is shown in pi itself, not only when you ask for it. Each one appears in the widget above the editor:
-
-```
-Tunnels  ● 2 open
-────────────────────────────────────────────────────────────
-● staging/db       127.0.0.1:5432  → db.internal:5432       3 conns
-● staging/preview  127.0.0.1:8080  ← 127.0.0.1:3000         until 11:30Z
-```
-
-and the footer carries a short summary (`SSH tunnel db on 127.0.0.1:5432`, or `2 SSH tunnels open`). Both are cleared the moment the last tunnel closes, so nothing claims a forward is open when it is not.
-
-This is deliberate rather than decorative: a forgotten tunnel is a port on your machine reaching into someone else's network, and a listing that has scrolled out of view does not remind you of it.
-
-In modes without an interface — `rpc`, `json`, `print` — nothing is drawn and nothing fails.
-
-#### Seeing and stopping them
-
-```yaml
-ssh_tunnel: { action: list }        # running tunnels and stored definitions
-ssh_tunnel: { action: "stop-all" }
-```
-
-`ssh_status` also lists anything currently running, so a forgotten tunnel does not stay invisible.
-
-#### Binding to something other than loopback
-
-`bind` defaults to `127.0.0.1`, which means only this machine (or only the server, for a remote tunnel) can use the tunnel. Setting it to `0.0.0.0` publishes the forwarded service to the whole network — the tool output says so when you do. For a remote tunnel, binding anything but loopback additionally needs `GatewayPorts` enabled in the server's `sshd_config`; without it sshd silently binds loopback instead.
-
-#### How long it stays up
-
-A tunnel holds its own SSH connection open and keeps listening after the tool call returns. It ends when:
-
-- you stop it (`action: stop` or `stop-all`),
-- its `durationSeconds` expires,
-- the underlying SSH connection drops, or
-- the pi session ends.
-
-Each tunnel owns its own SSH connection. Sharing one would be tidier on the wire, but a single dropped connection would take every tunnel down with it.
-
-SSH-level keepalives are enabled (every 15s, four unanswered probes before giving up). ssh2 sends none by default, and without them an idle tunnel behind a NAT or a stateful firewall keeps looking alive long after the path has been dropped. With them, a dead connection is noticed within about a minute, the local listener is closed, and the tunnel disappears from `ssh_tunnel list` — rather than accepting connections that silently go nowhere.
-
-There is no automatic reconnect: a tunnel that dies stays dead and has to be started again.
+SSH keepalives run every 15 seconds with four unanswered probes before the connection is considered dead. There is no automatic reconnect: a tunnel that dies stays dead and must be started again. Each tunnel owns its target connection; with a jump host, that target rides on the pooled jump connection.
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `/ssh <command>` | Run a command on the active host. |
+| `/ssh <command>` | Ask pi to run a command on the active host. |
 | `/ssh-key` | Set up passwordless login for the active host. |
+| `/ssh-status` | Open the Pi Web card or the terminal status view. |
+
+## Host key verification
+
+Host keys are checked against `~/.ssh/known_hosts`, the same file OpenSSH uses. Hashed entries and `[host]:port` forms are understood. Each jump hop is verified separately.
+
+- **Unknown host** → the connection is refused and the fingerprint is shown. Confirm it, then retry with `acceptNewHostKey: true`.
+- **Changed key** → a hard failure with both fingerprints. Resolve it deliberately with `ssh-keygen -R <host>` after checking why the key changed.
+- **Revoked key** → always refused.
+
+`strictHostKey: false` disables the check. It removes the only protection against a machine-in-the-middle and should be reserved for disposable lab machines.
+
+## Configuration
+
+Profiles live in `~/.pi/ssh-config.json`, written atomically with mode `0600` because it can contain a password, a password-file path, a key passphrase or a TOTP-file path.
+
+```json
+{
+  "profiles": {
+    "bastion": {
+      "host": "bastion.example.com",
+      "port": 22,
+      "user": "littlepenguin",
+      "privateKeyPath": "/home/littlepenguin/.ssh/id_ed25519"
+    },
+    "secure": {
+      "host": "secure.internal",
+      "port": 22,
+      "user": "littlepenguin",
+      "passwordFile": "/home/littlepenguin/.ssh/secure.passwd",
+      "totpSecretFile": "/home/littlepenguin/.ssh/secure.totp",
+      "jump": "bastion",
+      "autoKey": false
+    }
+  },
+  "activeProfile": "bastion"
+}
+```
+
+Every host-specific tool also accepts a one-off `profile` parameter, so several hosts can be used in one session without switching the active profile.
+
+The file can be edited while pi is running. Writes merge with the current file, preserve unknown fields, and skip rewriting unchanged content. A save goes to a private temporary file and is renamed into place, so an interrupted write cannot truncate the config.
 
 ## Skills
 
 | Skill | Purpose |
 |-------|---------|
-| `ssh-remote-work` | Choosing the right host, the absence of a shell and a TTY, reading before writing, and what each connection error actually means. |
-| `ssh-key-setup` | The password-to-key switch, why an existing key is never overwritten, and why the password stays until the key is proven. |
-
-## Host key verification
-
-Host keys are checked against `~/.ssh/known_hosts` — the same file OpenSSH uses, so hosts you have already visited with `ssh` are recognised, and hosts recorded here are recognised by `ssh`. Hashed entries (`ssh-keygen -H`) and `[host]:port` forms are both understood.
-
-- **Unknown host** → the connection is refused and the fingerprint shown. Confirm it, then re-run with `acceptNewHostKey: true` to record it.
-- **Changed key** → a hard failure with both fingerprints. This is what a machine-in-the-middle looks like; it is also what a reinstalled server looks like. It has to be resolved deliberately with `ssh-keygen -R <host>`.
-- **Revoked key** (`@revoked` in known_hosts) → always refused.
-
-`strictHostKey: false` in a profile turns the check off. It removes the only protection SSH has against an attacker on the network path, so it exists for throwaway lab machines and nothing else.
-
-## Configuration
-
-Profiles live in `~/.pi/ssh-config.json`, written atomically with mode `0600` because it can hold passwords and key passphrases.
-
-```json
-{
-  "profiles": {
-    "staging": {
-      "host": "staging.example.com",
-      "port": 22,
-      "user": "deploy",
-      "privateKeyPath": "/home/pat/.ssh/id_ed25519_pi_staging"
-    }
-  },
-  "activeProfile": "staging"
-}
-```
-
-Every tool also takes a one-off `profile` parameter, so several hosts can be used in one session without switching.
-
-### Editing the file by hand
-
-The file is safe to edit while pi is running, and safe to share with a second pi session:
-
-- **Writes merge.** Every write re-reads the file first and applies only its own change, so a host you added by hand — or one another session added — is not erased by an unrelated write from pi.
-- **Outside edits are picked up** without restarting pi; the next tool call sees them.
-- **Unknown keys survive.** A top-level key this version does not understand, or an extra field inside a profile such as a comment, is written back untouched.
-- **Nothing is rewritten needlessly.** A save that would not change the contents does not touch the file, so mtimes stay put and file watchers stay quiet.
-
-Writes are atomic: the new contents go to a private temporary file that is renamed into place, so an interrupted write cannot truncate the config.
+| `ssh-remote-work` | Choosing the right host, working without a TTY, reading before writing, and interpreting connection errors. |
+| `ssh-key-setup` | The password-to-key switch, why keys are never overwritten, and why verification comes before removing a password. |
 
 ## Platform support
 
-The SSH tools, tunnels and file transfer work on Windows, macOS and Linux. Nothing in this package spawns a process — SSH comes from [ssh2](https://github.com/mscdex/ssh2) in pure JavaScript, keys are generated with Node's crypto, and there are no POSIX-only paths. A test asserts all three, so a change that introduces one fails the suite rather than only failing on someone else's machine.
+The SSH tools, Pi Web card, SFTP and tunnels work on Windows, macOS and Linux. No code path shells out to an SSH binary.
 
-The CPU/memory widget is the exception: it currently reads Linux `/proc` and `nproc` data. Other remote systems still show reachability but report `metrics unavailable: unsupported`.
+The CPU/memory overview currently depends on Linux `/proc` and `nproc`; other remote systems show reachability only. Windows uses ACLs rather than POSIX mode bits, so `ssh_doctor` reports file-mode limitations there instead of pretending `chmod` is sufficient.
 
-One difference is real and worth knowing: **file permissions are not enforced on Windows.** The config file and private keys are written with mode `0600`, but Windows governs access through ACLs and `chmod` only toggles the read-only bit. `ssh_doctor` reports this as a note on Windows rather than staying quiet about it. The practical answer is the same as everywhere: let the first connection replace the stored password with a key, so the file stops holding a secret at all.
+The end-to-end tests start a real OpenSSH server on loopback when one is available and skip those tests on machines without `sshd`.
 
-The end-to-end tests need an `sshd` to run against and skip themselves where there is none, which includes Windows.
+## Security boundaries
+
+The extension keeps secrets out of tool arguments, tool results and card data. It does **not** create an operating-system sandbox. A model that can also run `bash` or read arbitrary files as the same user can read `~/.pi/ssh-config.json`, a private key, a password file or a TOTP seed. Real isolation requires restricting those tools or running pi under a separate OS account or container.
+
+Passwords are stored in plaintext in the config or password file; they are not encrypted. TOTP seeds are likewise plaintext, protected by file permissions. Prefer key authentication, keep the TOTP file private, and rotate credentials if a file may have been exposed.
 
 ## Development
 
@@ -346,9 +369,10 @@ The end-to-end tests need an `sshd` to run against and skip themselves where the
 npm install
 npm test
 npm run test:coverage
+npm pack --dry-run
 ```
 
-The suite runs end-to-end against a real OpenSSH server: it starts `sshd` on a loopback port with a host key generated by this package, then exercises the handshake, host key verification (including a simulated key change), exit codes, SFTP, the full key bootstrap, and both tunnel directions with real traffic flowing through them. Those tests skip themselves on machines without `sshd` rather than failing.
+The suite covers profile loading, password files, TOTP parsing, keyboard-interactive prompt handling, jump chains, idle reclamation, the Pi Web card state, and end-to-end SSH against a real `sshd` when available.
 
 ## License
 

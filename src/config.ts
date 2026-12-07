@@ -247,6 +247,12 @@ export function getActiveProfile(): string | null {
 
 export function saveProfile(name: string, profile: SshProfile): void {
   mutate((store) => {
+    if (profile.password && profile.passwordFile) {
+      throw new Error(`Profile "${name}" cannot hold a password and a password file at once. Clear one of them.`);
+    }
+    if (store.profiles[name]?.totpSecretFile && !profile.totpSecretFile) {
+      throw new Error(`TOTP is enabled for "${name}". Include its secret file or use ssh_profile clear-totp explicitly.`);
+    }
     const profiles = { ...store.profiles, [name]: profile };
     const activeProfile =
       !store.activeProfile || Object.keys(profiles).length === 1 ? name : store.activeProfile;

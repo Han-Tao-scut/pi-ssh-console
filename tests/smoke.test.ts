@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { SshSetupTool } from "../src/tools/ssh-setup.ts";
 import { SshStatusTool } from "../src/tools/ssh-status.ts";
 import { SshProfileTool } from "../src/tools/ssh-profile.ts";
+import { SshTotpTool } from "../src/tools/ssh-totp.ts";
 import { SshExecTool } from "../src/tools/ssh-exec.ts";
 import { SshListTool } from "../src/tools/ssh-list.ts";
 import { SshUploadTool } from "../src/tools/ssh-upload.ts";
@@ -20,6 +21,7 @@ const allTools = [
   SshSetupTool,
   SshStatusTool,
   SshProfileTool,
+  SshTotpTool,
   SshExecTool,
   SshListTool,
   SshUploadTool,
@@ -31,8 +33,8 @@ const allTools = [
 ];
 
 describe("Tool structure smoke test", () => {
-  it("has exactly 11 tools", () => {
-    assert.strictEqual(allTools.length, 11);
+  it("has exactly 12 tools", () => {
+    assert.strictEqual(allTools.length, 12);
   });
 
   for (const tool of allTools) {
@@ -77,7 +79,7 @@ describe("Extension entry point", () => {
     } as any);
 
     assert.deepStrictEqual(registered.sort(), allTools.map((t) => t.name).sort());
-    assert.deepStrictEqual(commands.sort(), ["ssh", "ssh-key"]);
+    assert.deepStrictEqual(commands.sort(), ["ssh", "ssh-key", "ssh-status"]);
   });
 
   it("closes tunnels when the session ends, so nothing outlives pi", async () => {

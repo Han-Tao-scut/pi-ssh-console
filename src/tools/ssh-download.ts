@@ -4,7 +4,7 @@
 
 import { Type } from "typebox";
 import { resolveForConnection, withNote } from "./shared.ts";
-import { downloadFile, withConnection } from "../clients/ssh-client.ts";
+import { downloadFile, withConnection, type ConnectionPool } from "../clients/ssh-client.ts";
 import { formatTransfer } from "../formatting/formatters.ts";
 
 export const SshDownloadTool = {
@@ -34,16 +34,19 @@ export const SshDownloadTool = {
       acceptNewHostKey?: boolean;
     },
     signal: AbortSignal,
+    pool?: ConnectionPool,
   ) {
     const { name, profile, note } = await resolveForConnection(params.profile, {
       acceptNewHostKey: params.acceptNewHostKey,
       signal,
+      pool,
     });
 
     const result = await withConnection(
       profile,
-      { signal, acceptNewHostKey: params.acceptNewHostKey },
-      (connection) => downloadFile(connection, params.remotePath, params.localPath),
+      { signal, acceptNewHostKey: params.acceptNewHostKey, profileName: name },
+      (connection) => downloadFile(connection, params.remotePath, params.localPath, signal),
+      pool,
     );
 
     return {

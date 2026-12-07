@@ -19,6 +19,7 @@ import {
 import { formatTunnelList, formatTunnelStarted } from "../formatting/formatters.ts";
 import type { TunnelDefinition } from "../types.ts";
 import { TunnelError } from "../types.ts";
+import type { ConnectionPool } from "../clients/ssh-client.ts";
 
 const ACTIONS = new Set(["start", "stop", "stop-all", "list", "define", "forget"]);
 
@@ -119,6 +120,7 @@ export const SshTunnelTool = {
       acceptNewHostKey?: boolean;
     },
     signal: AbortSignal,
+    pool?: ConnectionPool,
   ) {
     const action = (params.action ?? "list").toLowerCase();
     if (!ACTIONS.has(action)) {
@@ -215,6 +217,7 @@ export const SshTunnelTool = {
     const { name: profileName, profile, note } = await resolveForConnection(params.profile, {
       acceptNewHostKey: params.acceptNewHostKey,
       signal,
+      pool,
     });
 
     const stored = profile.tunnels?.[params.name];
@@ -239,6 +242,7 @@ export const SshTunnelTool = {
       acceptNewHostKey: params.acceptNewHostKey,
       durationSeconds: params.durationSeconds,
       signal,
+      pool,
     });
 
     return {

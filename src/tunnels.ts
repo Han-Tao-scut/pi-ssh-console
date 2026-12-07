@@ -8,13 +8,16 @@
  * that `ssh_tunnel list` and `ssh_status` show, each one can carry a time
  * limit, and the extension closes all of them when the pi session ends.
  *
- * Each tunnel owns its own SSH connection. Sharing one would be tidier on the
- * wire, but a single dropped connection would then take every tunnel with it.
+ * Each tunnel owns its target SSH connection. When the profile uses a jump
+ * host, that target connection rides on the session's pooled, authenticated
+ * jump connection instead of authenticating the jump again. A target failure
+ * therefore affects one tunnel, while a jump-host failure affects only the
+ * tunnels that depend on that shared hop.
  */
 
 import * as net from "node:net";
 import type { Connection } from "./clients/ssh-client.ts";
-import { connect } from "./clients/ssh-client.ts";
+import { connect, type ConnectionPool } from "./clients/ssh-client.ts";
 import type { RunningTunnel, SshProfile, TunnelDefinition } from "./types.ts";
 import { TunnelError } from "./types.ts";
 
@@ -254,6 +257,8 @@ export interface StartTunnelOptions {
   /** Close the tunnel automatically after this long. */
   readonly durationSeconds?: number;
   readonly signal?: AbortSignal;
+  /** Reuse the session's authenticated jump chain while keeping this tunnel's target connection private. */
+  readonly pool?: ConnectionPool;
 }
 
 export async function startTunnel(options: StartTunnelOptions): Promise<RunningTunnel> {
@@ -267,10 +272,24 @@ export async function startTunnel(options: StartTunnelOptions): Promise<RunningT
     );
   }
 
-  const connection = await connect(options.profile, {
-    acceptNewHostKey: options.acceptNewHostKey,
-    signal: options.signal,
-  });
+  let connection: Connection;
+  let release: () => void;
+  if (options.pool) {
+    const opened = await options.pool.openIsolated(options.profile, {
+      acceptNewHostKey: options.acceptNewHostKey,
+      profileName,
+      signal: options.signal,
+    });
+    connection = opened.connection;
+    release = opened.release;
+  } else {
+    connection = await connect(options.profile, {
+      acceptNewHostKey: options.acceptNewHostKey,
+      profileName,
+      signal: options.signal,
+    });
+    release = () => connection.client.end();
+  }
 
   const handle: TunnelHandle = {
     id,
@@ -282,7 +301,7 @@ export async function startTunnel(options: StartTunnelOptions): Promise<RunningT
     connections: 0,
     stopped: false,
     stop: async () => {
-      connection.client.end();
+      release();
       running.delete(id);
     },
   };
@@ -293,7 +312,7 @@ export async function startTunnel(options: StartTunnelOptions): Promise<RunningT
         ? await startLocal(connection, definition, handle)
         : await startRemote(connection, definition, handle);
   } catch (err) {
-    connection.client.end();
+    release();
     throw err;
   }
 

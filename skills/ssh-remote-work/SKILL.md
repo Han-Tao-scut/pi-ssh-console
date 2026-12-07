@@ -1,7 +1,7 @@
 ---
 name: ssh-remote-work
 description: Work on a remote machine over SSH - run commands, inspect logs and configuration, and move files with SFTP. Use whenever the task belongs on another host, for example deploying or restarting a service, reading logs on a server, checking disk or process state, copying a build artefact to or from a machine, or anything the user describes as "on the server", "on the NAS", "on staging", or by a hostname. Also covers what to do when a connection fails and how to read a host key warning.
-allowed-tools: ssh_status, ssh_profile, ssh_exec, ssh_list, ssh_upload, ssh_download, ssh_doctor
+allowed-tools: ssh_status, ssh_profile, ssh_totp, ssh_exec, ssh_list, ssh_upload, ssh_download, ssh_doctor
 ---
 
 # Working on a remote host
@@ -20,9 +20,21 @@ host is not recoverable by apologising.
 If the user names a host you have no profile for, say so and ask for the
 details rather than guessing at a hostname.
 
+For a host requiring TOTP, the user stores the seed in a private local file;
+use `ssh_profile` with `action: totp` and `totpSecretFile` set to that file's
+path. Never ask the user to put the seed or one-time code in chat or tool
+arguments. Automatic key installation is disabled for TOTP profiles. Use
+`ssh_totp` to check local generation without revealing the code; SSH tools
+generate and submit it automatically during authentication. After an
+authentication failure, do not retry blindly: check the cause, account-lock
+policy and whether the server permits reuse of a code in the same time window.
+Opening or refreshing `/ssh-status` authenticates to collect host metrics when
+no reusable TOTP connection exists and may consume a code.
+
 ## Running commands
 
-`ssh_exec` opens a connection, runs one command, and closes it. There is no
+Each `ssh_exec` call runs a separate command. Authenticated sessions may reuse
+an existing connection for every authentication method, but there is no
 persistent shell, which has two consequences worth remembering:
 
 - **State does not carry over.** `cd /var/log` in one call does not affect the
@@ -68,7 +80,8 @@ The error usually says which layer failed. Work from it rather than retrying:
   someone between you and it. Never work around it by disabling host key
   checking. Relay the message; the user has to resolve it deliberately.
 - **"rejected the credentials"** - user name, password or key is wrong, or the
-  key is not in the remote authorized_keys. `ssh_authorize` fixes the last one.
+  key is not in the remote authorized_keys. For profiles without TOTP,
+  `ssh_authorize` can fix the last one.
 - **"refused the connection"** - nothing is listening: wrong port, or sshd is
   down.
 - Something about the local environment - run `ssh_doctor`, which reports what
@@ -81,11 +94,9 @@ keeps running until stopped, its time limit expires, or the session ends.
 
 - Start one only when something actually needs it, and tell the user it is
   running and how to reach it.
-- Open tunnels are shown in pi's widget above the editor and summarised in the
-  footer for as long as they last, so the user can see them without asking.
-  `ssh_tunnel action list` and `ssh_status` give the same information on
-  demand; check one of them before starting another tunnel for the same
-  purpose.
+- Open tunnels are listed in `/ssh-status` and summarised in the footer for
+  as long as they last. `ssh_tunnel action list` and `ssh_status` also list
+  them; check one before starting another tunnel for the same purpose.
 - Stop tunnels when the work that needed them is done rather than leaving them
   open for the rest of the session.
 - `bind` defaults to loopback. Do not set it to `0.0.0.0` unless the user asked

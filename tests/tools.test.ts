@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import ssh2 from "ssh2";
 
 const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ssh-tools-"));
 const originalHome = process.env.HOME;
@@ -44,6 +45,109 @@ after(() => {
 });
 
 describe("ssh_setup validation", () => {
+  it("does not accept passwords or passphrases as model-visible parameters", () => {
+    const properties = (SshSetupTool.parameters as any).properties;
+    assert.ok(!("password" in properties));
+    assert.ok(!("passphrase" in properties));
+    assert.strictEqual((SshSetupTool.parameters as any).additionalProperties, false);
+    assert.throws(
+      () => SshSetupTool.execute(
+        "1",
+        { name: "leak", host: "h", user: "u", password: "must-not-appear" },
+        signal,
+        {
+          hasUI: true,
+          mode: "rpc",
+          ui: {
+            input: async () => assert.fail("the secret argument must be rejected before prompting"),
+            custom: async () => assert.fail("the secret argument must be rejected before prompting"),
+          },
+        } as any,
+      ),
+      /not accepted/,
+    );
+  });
+
+  it("prompts for a password and keeps it out of the tool result", async () => {
+    const password = "  interactive password with spaces  ";
+    const prompts: string[] = [];
+    const result = await SshSetupTool.execute(
+      "1",
+      { name: "interactive-password", host: "h", user: "u", autoKey: false },
+      signal,
+      {
+        hasUI: true,
+        mode: "rpc",
+        ui: {
+          input: async (title: string) => {
+            prompts.push(title);
+            return password;
+          },
+          custom: async () => assert.fail("RPC mode must use the input dialog"),
+        },
+      } as any,
+    );
+
+    assert.deepStrictEqual(prompts, ["SSH password for u@h"]);
+    assert.strictEqual(config.getProfile("interactive-password")!.password, password);
+    assert.strictEqual(result.details.hasPassword, true);
+    assert.ok(!JSON.stringify(result).includes(password));
+  });
+
+  it("prompts for an encrypted private key's passphrase", async () => {
+    const passphrase = "encrypted key passphrase";
+    const keyPath = path.join(testHome, "keys", "encrypted_ed25519");
+    fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+    const pair = ssh2.utils.generateKeyPairSync("ed25519", {
+      passphrase,
+      cipher: "aes256-cbc",
+    });
+    fs.writeFileSync(keyPath, pair.private, { mode: 0o600 });
+    fs.chmodSync(keyPath, 0o600);
+    const prompts: string[] = [];
+
+    const result = await SshSetupTool.execute(
+      "1",
+      { name: "encrypted-key", host: "h", user: "u", privateKeyPath: keyPath },
+      signal,
+      {
+        hasUI: true,
+        mode: "rpc",
+        ui: {
+          input: async (title: string) => {
+            prompts.push(title);
+            return passphrase;
+          },
+          custom: async () => assert.fail("RPC mode must use the input dialog"),
+        },
+      } as any,
+    );
+
+    assert.deepStrictEqual(prompts, ["Passphrase for the private key for u@h"]);
+    assert.strictEqual(config.getProfile("encrypted-key")!.passphrase, passphrase);
+    assert.strictEqual(result.details.hasKey, true);
+    assert.ok(!JSON.stringify(result).includes(passphrase));
+  });
+
+  it("saves nothing when interactive password entry is cancelled", async () => {
+    await assert.rejects(
+      async () => SshSetupTool.execute(
+        "1",
+        { name: "cancelled-password", host: "h", user: "u" },
+        signal,
+        {
+          hasUI: true,
+          mode: "rpc",
+          ui: {
+            input: async () => undefined,
+            custom: async () => assert.fail("RPC mode must use the input dialog"),
+          },
+        } as any,
+      ),
+      /cancelled/,
+    );
+    assert.strictEqual(config.getProfile("cancelled-password"), null);
+  });
   it("refuses an empty host or user", () => {
     assert.throws(
       () => SshSetupTool.execute("1", { name: "a", host: "  ", user: "u", password: "p" }, signal),
@@ -107,6 +211,25 @@ describe("ssh_setup validation", () => {
 });
 
 describe("ssh_profile", () => {
+  it("does not accept passwords or passphrases as model-visible parameters", () => {
+    assert.strictEqual((SshProfileTool.parameters as any).additionalProperties, false);
+    assert.throws(
+      () => SshProfileTool.execute(
+        "1",
+        { action: "password", name: "pw", password: "must-not-appear" } as any,
+        signal,
+        {
+          hasUI: true,
+          mode: "rpc",
+          ui: {
+            input: async () => assert.fail("the secret argument must be rejected before prompting"),
+            custom: async () => assert.fail("the secret argument must be rejected before prompting"),
+          },
+        } as any,
+      ),
+      /not accepted/,
+    );
+  });
   it("lists profiles without arguments", () => {
     const result = SshProfileTool.execute("1", {}, signal);
     assert.ok(result.details.profiles.includes("pw"));
@@ -126,6 +249,27 @@ describe("ssh_profile", () => {
   it("reports a missing profile on delete", () => {
     const result = SshProfileTool.execute("1", { action: "delete", name: "ghost" }, signal);
     assert.strictEqual(result.details.deleted, false);
+  });
+
+  it("updates a password through interactive entry without returning it", async () => {
+    const password = "replacement password";
+    const result = await SshProfileTool.execute(
+      "1",
+      { action: "password", name: "pw" },
+      signal,
+      {
+        hasUI: true,
+        mode: "rpc",
+        ui: {
+          input: async () => password,
+          custom: async () => assert.fail("RPC mode must use the input dialog"),
+        },
+      } as any,
+    );
+
+    assert.strictEqual(config.getProfile("pw")!.password, password);
+    assert.strictEqual(result.details.hasPassword, true);
+    assert.ok(!JSON.stringify(result).includes(password));
   });
 });
 

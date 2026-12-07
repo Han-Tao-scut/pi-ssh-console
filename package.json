@@ -1,12 +1,17 @@
 {
   "name": "pi-ssh-console",
-  "version": "1.0.0",
-  "description": "SSH client extension for pi with live host reachability, Linux CPU/memory use and tunnel overviews. Tools, commands and skills remain compatible with pi-ssh.",
+  "version": "2.0.0",
+  "description": "SSH console for pi with Pi Web status cards, password/TOTP and jump-host login, SFTP, tunnels, and 3-minute idle connection reclamation. Tools, commands and profiles remain compatible with pi-ssh.",
   "keywords": [
     "pi-package",
     "pi-extension",
+    "pi-web",
     "ssh",
     "sftp",
+    "ssh-client",
+    "totp",
+    "jump-host",
+    "port-forwarding",
     "remote",
     "ssh2",
     "pi-ssh-console"
@@ -27,7 +32,8 @@
   "files": [
     "index.ts",
     "src",
-    "skills"
+    "skills",
+    "docs"
   ],
   "type": "module",
   "engines": {
@@ -40,9 +46,12 @@
     "test:coverage": "node --experimental-test-module-mocks --experimental-test-coverage --test 'tests/**/*.test.ts'"
   },
   "dependencies": {
+    "otpauth": "9.6.0",
     "ssh2": "^1.17.0"
   },
   "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "publishConfig": {

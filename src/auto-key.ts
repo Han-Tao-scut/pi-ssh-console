@@ -12,6 +12,7 @@
  */
 
 import type { SshProfile } from "./types.ts";
+import type { ConnectionPool } from "./clients/ssh-client.ts";
 import { authorizeKey } from "./authorize.ts";
 import { getProfile } from "./config.ts";
 
@@ -25,13 +26,16 @@ export interface UpgradeOutcome {
 
 /** Does this profile still log in with a password and nothing else? */
 export function needsKeyUpgrade(profile: SshProfile): boolean {
-  if (profile.autoKey === false) return false;
+  // MFA profiles and password files must not silently install a key or
+  // consume multiple OTPs; the user decides with ssh_authorize.
+  if (profile.autoKey === false || profile.totpSecretFile || profile.passwordFile) return false;
   return Boolean(profile.password) && !profile.privateKeyPath;
 }
 
 export interface UpgradeOptions {
   readonly acceptNewHostKey?: boolean;
   readonly signal?: AbortSignal;
+  readonly pool?: ConnectionPool;
 }
 
 /**
@@ -54,6 +58,7 @@ export async function ensureKeyAuthentication(
       profile,
       acceptNewHostKey: options.acceptNewHostKey,
       signal: options.signal,
+      pool: options.pool,
       // The point of the upgrade is that the password stops being stored.
       removePassword: true,
     });

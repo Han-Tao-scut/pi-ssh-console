@@ -24,6 +24,7 @@ const DEFAULT_PROBE_CONCURRENCY = 2;
 export type HostState =
   | "checking"
   | "up"
+  | "via-jump"
   | "timeout"
   | "refused"
   | "dns-error"
@@ -37,6 +38,9 @@ export interface HostStatus {
   readonly state: HostState;
   readonly address?: string;
   readonly latencyMs?: number;
+  /** Jump profile that carries this connection, if configured. */
+  readonly jumpHost?: string;
+  /** Error or probe detail. Never use this field for routing information. */
   readonly detail?: string;
   /** CPU and memory readings, when an authenticated sample succeeded. */
   readonly resources?: HostResources;
@@ -80,7 +84,8 @@ export function displayValue(value: unknown): string {
 export function describeAuthMethod(profile: SshProfile): string {
   const methods: string[] = [];
   if (displayValue(profile.privateKeyPath)) methods.push("key");
-  if (profile.password) methods.push("password");
+  if (profile.password || profile.passwordFile) methods.push("password");
+  if (profile.totpSecretFile) methods.push("TOTP");
   return methods.length > 0 ? methods.join("+") : "none";
 }
 
@@ -169,6 +174,13 @@ export async function probeHost(
     return { name, profile, state: "invalid", detail: "host, user or port" };
   }
 
+  // A jump-only host is not reachable from here by definition: probing it
+  // directly would report a DNS failure that says nothing about the host.
+  // Confirming reachability would mean authenticating on every HUD refresh.
+  if (profile.jump) {
+    return { name, profile, state: "via-jump", jumpHost: profile.jump };
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const dnsStarted = performance.now();
   let addresses: LookupAddress[];
@@ -241,6 +253,7 @@ export function initialHostStatuses(
     name,
     profile,
     state: "checking" as const,
+    jumpHost: profile.jump,
     resourceState: "loading" as const,
   }));
 }
@@ -259,10 +272,11 @@ export function reconcileHostStatuses(
     const sameEndpoint = earlier
       && earlier.profile.host === profile.host
       && earlier.profile.port === profile.port
-      && earlier.profile.user === profile.user;
+      && earlier.profile.user === profile.user
+      && earlier.profile.jump === profile.jump;
     return sameEndpoint
-      ? { ...earlier, profile }
-      : { name, profile, state: "checking" as const, resourceState: "loading" as const };
+      ? { ...earlier, profile, jumpHost: profile.jump }
+      : { name, profile, state: "checking" as const, jumpHost: profile.jump, resourceState: "loading" as const };
   });
 }
 
@@ -277,8 +291,10 @@ export function mergeHostResources(
     const sameEndpoint = earlier
       && earlier.profile.host === status.profile.host
       && earlier.profile.port === status.profile.port
-      && earlier.profile.user === status.profile.user;
-    if (!earlier || !sameEndpoint || status.state !== "up") {
+      && earlier.profile.user === status.profile.user
+      && earlier.profile.jump === status.profile.jump;
+    const reachable = status.state === "up" || status.state === "via-jump";
+    if (!earlier || !sameEndpoint || !reachable) {
       return { ...status, resourceState: "loading" as const };
     }
     return {
@@ -308,6 +324,8 @@ function stateLabel(status: HostStatus): string {
       return "checking";
     case "up":
       return `up ${formatLatency(status.latencyMs ?? Number.NaN)}`;
+    case "via-jump":
+      return "via jump";
     case "timeout":
       return "timeout";
     case "refused":
@@ -329,6 +347,7 @@ interface HostRow {
   readonly endpoint: string;
   readonly health: string;
   readonly auth: string;
+  readonly jump?: string;
   readonly hostKeyOff: boolean;
   readonly active: boolean;
 }
@@ -354,6 +373,7 @@ function hostRow(status: HostStatus, activeProfile: string | null): HostRow {
     endpoint: `${user}@${formatHostPort(host, port)}${resolved}`,
     health: stateLabel(status),
     auth: describeAuthMethod(profile),
+    jump: displayValue(status.jumpHost ?? profile.jump) || undefined,
     hostKeyOff: profile.strictHostKey === false,
     active: status.name === activeProfile,
   };
@@ -362,12 +382,16 @@ function hostRow(status: HostStatus, activeProfile: string | null): HostRow {
 function healthStyle(status: HostStatus): AnsiStyle {
   if (status.state === "up") return "green";
   if (status.state === "checking") return "yellow";
+  // Reachability is unknown rather than bad; the jump host itself shows its
+  // own probe result on its own row.
+  if (status.state === "via-jump") return "yellow";
   return "red";
 }
 
 function healthDot(status: HostStatus): string {
   if (status.state === "up") return "●";
   if (status.state === "checking") return "◌";
+  if (status.state === "via-jump") return "↳";
   return "○";
 }
 
@@ -391,7 +415,12 @@ interface ResourceLines {
 }
 
 function resourceLines(status: HostStatus): ResourceLines | null {
-  if (status.state !== "up" || status.resourceState === undefined) return null;
+  if (
+    (status.state !== "up" && status.state !== "via-jump")
+    || status.resourceState === undefined
+  ) {
+    return null;
+  }
 
   const indent = "    ";
   if (status.resourceState === "loading") {
@@ -422,7 +451,8 @@ function resourceLines(status: HostStatus): ResourceLines | null {
 function plainHostRow(row: HostRow, widths: RowWidths): string {
   const marker = row.active ? "▸" : " ";
   const auth = row.hostKeyOff ? `${row.auth}  hostkey off` : row.auth;
-  return `${healthDot(row.status)} ${marker} ${row.name.padEnd(widths.name)}  ${row.endpoint.padEnd(widths.endpoint)}  ${row.health.padEnd(widths.health)}  ${auth}`.trimEnd();
+  const jump = row.jump ? `  jump: ${row.jump}` : "";
+  return `${healthDot(row.status)} ${marker} ${row.name.padEnd(widths.name)}  ${row.endpoint.padEnd(widths.endpoint)}  ${row.health.padEnd(widths.health)}  ${auth}${jump}`.trimEnd();
 }
 
 function styledHostRow(row: HostRow, widths: RowWidths): string {
@@ -433,8 +463,9 @@ function styledHostRow(row: HostRow, widths: RowWidths): string {
   const health = styled(row.health, color);
   const healthCell = health + " ".repeat(widths.health - row.health.length);
   const auth = styled(row.auth, "dim");
+  const jump = row.jump ? `  ${styled(`jump: ${row.jump}`, "cyan")}` : "";
   const warning = row.hostKeyOff ? `  ${styled("hostkey off", "yellow")}` : "";
-  return `${styled(healthDot(row.status), "bold", color)} ${marker} ${nameCell}  ${row.endpoint.padEnd(widths.endpoint)}  ${healthCell}  ${auth}${warning}`.trimEnd();
+  return `${styled(healthDot(row.status), "bold", color)} ${marker} ${nameCell}  ${row.endpoint.padEnd(widths.endpoint)}  ${healthCell}  ${auth}${jump}${warning}`.trimEnd();
 }
 
 /** A plain row without ANSI, useful for narrow clients and tests. */

@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { defaultKnownHostsPath } from "./known-hosts.ts";
+import { expandPath, getProfiles } from "./config.ts";
 
 export type CheckStatus = "ok" | "note" | "problem";
 
@@ -174,6 +175,51 @@ function checkConfigDirectory(): Check {
 }
 
 /**
+ * Password files hold what the config otherwise would, so they get the
+ * same owner-only requirement -- and a missing one is a login that will fail.
+ */
+function checkPasswordFiles(): Check {
+  const files = [
+    ...new Set(
+      Object.values(getProfiles())
+        .map((profile) => profile.passwordFile)
+        .filter((file): file is string => Boolean(file))
+        .map((file) => expandPath(file)),
+    ),
+  ];
+  if (files.length === 0) {
+    return { name: "Password files", status: "ok", detail: "none configured" };
+  }
+
+  for (const file of files) {
+    let mode: number;
+    try {
+      mode = fs.statSync(file).mode & 0o777;
+    } catch {
+      return {
+        name: "Password files",
+        status: "problem",
+        detail: `${file} does not exist or is not readable`,
+        remedy: "Recreate it with ssh_profile action password-file, or point the profile at the right path.",
+      };
+    }
+    if (process.platform !== "win32" && mode !== 0o600) {
+      return {
+        name: "Password files",
+        status: "problem",
+        detail: `${file} has mode ${mode.toString(8)} and holds a password`,
+        remedy: `chmod 600 ${file}`,
+      };
+    }
+  }
+  return {
+    name: "Password files",
+    status: "ok",
+    detail: `${files.length} file${files.length === 1 ? "" : "s"}, owner only`,
+  };
+}
+
+/**
  * Is an `ssh` command available? Purely informational: this extension does
  * not use it, but a user who wants to reuse a generated key from a terminal
  * will want to know.
@@ -220,6 +266,7 @@ export function runChecks(): Check[] {
     checkSshDirectory(),
     checkKnownHosts(),
     checkConfigDirectory(),
+    checkPasswordFiles(),
   ];
 }
 

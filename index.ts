@@ -8,6 +8,7 @@
  *   - ssh_setup: Store a host, user and credentials
  *   - ssh_status: List configured hosts, optionally testing a connection
  *   - ssh_profile: List, switch or delete hosts
+ *   - ssh_totp: Check local TOTP generation without exposing the code
  *   - ssh_exec: Run a command and return its output and exit code
  *   - ssh_list: List a remote directory over SFTP
  *   - ssh_upload: Copy a file to the remote host
@@ -28,12 +29,13 @@
  *   - Each tool is a single-responsibility module (tools/)
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { getConfig, loadConfig } from "./src/config.ts";
 import { SshSetupTool } from "./src/tools/ssh-setup.ts";
 import { SshStatusTool } from "./src/tools/ssh-status.ts";
 import { SshProfileTool } from "./src/tools/ssh-profile.ts";
+import { SshTotpTool } from "./src/tools/ssh-totp.ts";
 import { SshExecTool } from "./src/tools/ssh-exec.ts";
 import { SshListTool } from "./src/tools/ssh-list.ts";
 import { SshUploadTool } from "./src/tools/ssh-upload.ts";
@@ -42,108 +44,203 @@ import { SshKeygenTool } from "./src/tools/ssh-keygen.ts";
 import { SshAuthorizeTool } from "./src/tools/ssh-authorize.ts";
 import { SshDoctorTool } from "./src/tools/ssh-doctor.ts";
 import { SshTunnelTool } from "./src/tools/ssh-tunnel.ts";
+import { SessionConnections } from "./src/session-connections.ts";
 import { listTunnels, onTunnelsChanged, stopAllTunnels } from "./src/tunnels.ts";
-import { createSshIndicator } from "./src/ui.ts";
+import { renderSshLines, renderTunnelStatus, toCardState } from "./src/ui.ts";
 import { getHostMonitor, type HostMonitorSnapshot } from "./src/host-monitor.ts";
 
-const TOOL_REFRESH_DELAY_MS = 300;
+interface SessionState {
+  readonly connections: SessionConnections;
+  statusUi: { setStatus?: (id: string, text: string) => void } | null;
+  redraw: (() => void) | null;
+  closeStatus: (() => void) | null;
+  unsubscribeHosts: (() => void) | null;
+  unsubscribeTunnels: () => void;
+  unsubscribeConnections: () => void;
+  statusClosed: Promise<void> | null;
+}
 
 export default function (pi: ExtensionAPI) {
   // Load saved hosts on startup
   loadConfig();
+  const sessions = new WeakMap<object, SessionState>();
+  const stateFor = (ctx: ExtensionContext): SessionState => {
+    const owner = ctx.sessionManager;
+    let state = sessions.get(owner);
+    if (!state) {
+      state = {
+        connections: new SessionConnections(),
+        statusUi: null,
+        redraw: null,
+        closeStatus: null,
+        unsubscribeHosts: null,
+        unsubscribeTunnels: () => {},
+        unsubscribeConnections: () => {},
+        statusClosed: null,
+      };
+      const current = state;
+      current.unsubscribeTunnels = onTunnelsChanged((tunnels) => {
+        current.statusUi?.setStatus?.("pi-ssh", renderTunnelStatus(tunnels));
+        current.redraw?.();
+      });
+      current.unsubscribeConnections = current.connections.onChange(() => {
+        current.redraw?.();
+      });
+      sessions.set(owner, state);
+    }
+    return state;
+  };
+  const connectionsFor = (ctx: ExtensionContext): SessionConnections => stateFor(ctx).connections;
 
   // Register all tools
-  pi.registerTool(SshSetupTool);
-  pi.registerTool(SshStatusTool);
-  pi.registerTool(SshProfileTool);
-  pi.registerTool(SshExecTool);
-  pi.registerTool(SshListTool);
-  pi.registerTool(SshUploadTool);
-  pi.registerTool(SshDownloadTool);
+  pi.registerTool({
+    ...SshSetupTool,
+    execute: (id, params, signal, _onUpdate, ctx) =>
+      SshSetupTool.execute(id, params, signal!, ctx),
+  });
+  pi.registerTool<typeof SshStatusTool.parameters, unknown>({
+    ...SshStatusTool,
+    execute: (id, params, signal, _onUpdate, ctx) => SshStatusTool.execute(id, params, signal!, connectionsFor(ctx)),
+  });
+  pi.registerTool({
+    ...SshProfileTool,
+    execute: (id, params, signal, _onUpdate, ctx) =>
+      SshProfileTool.execute(id, params, signal!, ctx),
+  });
+  pi.registerTool({
+    ...SshTotpTool,
+    execute: async (id, params, signal) => SshTotpTool.execute(id, params, signal!),
+  });
+  pi.registerTool({
+    ...SshExecTool,
+    execute: (id, params, signal, _onUpdate, ctx) => SshExecTool.execute(id, params, signal!, connectionsFor(ctx)),
+  });
+  pi.registerTool({
+    ...SshListTool,
+    execute: (id, params, signal, _onUpdate, ctx) => SshListTool.execute(id, params, signal!, connectionsFor(ctx)),
+  });
+  pi.registerTool({
+    ...SshUploadTool,
+    execute: (id, params, signal, _onUpdate, ctx) => SshUploadTool.execute(id, params, signal!, connectionsFor(ctx)),
+  });
+  pi.registerTool({
+    ...SshDownloadTool,
+    execute: (id, params, signal, _onUpdate, ctx) => SshDownloadTool.execute(id, params, signal!, connectionsFor(ctx)),
+  });
   pi.registerTool(SshKeygenTool);
   pi.registerTool(SshAuthorizeTool);
   pi.registerTool(SshDoctorTool);
-  pi.registerTool(SshTunnelTool);
-
-  // The context carrying the interface only arrives with an event, so the
-  // indicator is wired up on session_start and refreshed whenever a tunnel or
-  // a host profile changes.
-  let showSsh: ReturnType<typeof createSshIndicator> | null = null;
-  let tunnels = listTunnels();
-  let hostSnapshot: HostMonitorSnapshot = {
-    hosts: [],
-    activeProfile: null,
-    checkedAt: undefined,
-  };
-  let toolRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let unsubscribeHosts: (() => void) | null = null;
-
-  function render(): void {
-    showSsh?.({
-      hosts: hostSnapshot.hosts,
-      activeProfile: hostSnapshot.activeProfile,
-      tunnels,
-      checkedAt: hostSnapshot.checkedAt,
-    });
-  }
-
-  /**
-   * A finished SSH tool is the quickest signal that a profile changed. The
-   * monitor coalesces the burst when several sessions see the same result.
-   */
-  function scheduleRefresh(): void {
-    if (!showSsh) return;
-    if (toolRefreshTimer) clearTimeout(toolRefreshTimer);
-    toolRefreshTimer = setTimeout(() => {
-      toolRefreshTimer = null;
-      getHostMonitor().refreshNow({ clearPermanentErrors: true });
-    }, TOOL_REFRESH_DELAY_MS);
-    toolRefreshTimer.unref?.();
-  }
-
-  const unsubscribeTunnels = onTunnelsChanged((next) => {
-    tunnels = next;
-    render();
+  pi.registerTool({
+    ...SshTunnelTool,
+    execute: (id, params, signal, _onUpdate, ctx) =>
+      SshTunnelTool.execute(id, params, signal!, connectionsFor(ctx)),
   });
 
-  // A tunnel is the one thing here that outlives its tool call, so it must
-  // not outlive the session that opened it.
-  pi.on("session_shutdown", async () => {
-    if (toolRefreshTimer) clearTimeout(toolRefreshTimer);
-    toolRefreshTimer = null;
-    unsubscribeHosts?.();
-    unsubscribeHosts = null;
-    unsubscribeTunnels();
-    showSsh?.({ hosts: [], activeProfile: null, tunnels: [], checkedAt: undefined });
-    showSsh = null;
-    hostSnapshot = { hosts: [], activeProfile: null, checkedAt: undefined };
-    await stopAllTunnels();
+  pi.on("session_start", async (_event, ctx) => {
+    const state = stateFor(ctx);
+    if (!ctx.hasUI) return;
+    state.statusUi = ctx.ui;
+    ctx.ui.setWidget?.("pi-ssh", undefined);
+    ctx.ui.setStatus?.("pi-ssh", renderTunnelStatus(listTunnels()));
   });
 
-  pi.on("session_start", async (_event: unknown, ctx: unknown) => {
-    const uiCtx = ctx as { hasUI?: boolean; ui?: unknown };
-    if (uiCtx.hasUI === false || !uiCtx.ui) {
-      unsubscribeHosts?.();
-      unsubscribeHosts = null;
-      showSsh = null;
-      return;
+  pi.on("session_shutdown", async (_event, ctx) => {
+    const state = sessions.get(ctx.sessionManager);
+    try {
+      state?.unsubscribeHosts?.();
+      if (state) state.unsubscribeHosts = null;
+      state?.closeStatus?.();
+      state?.unsubscribeTunnels();
+      state?.unsubscribeConnections();
+      state?.statusUi?.setStatus?.("pi-ssh", "");
+    } finally {
+      if (state) {
+        state.statusUi = null;
+        state.connections.close();
+        sessions.delete(ctx.sessionManager);
+      }
+      await stopAllTunnels();
     }
-    showSsh = createSshIndicator(ctx as never);
-    tunnels = listTunnels();
-
-    // Every session draws a widget, but they all share one monitor. A second
-    // session subscribes to the same snapshot instead of starting a second
-    // 30-second probe loop.
-    unsubscribeHosts?.();
-    unsubscribeHosts = getHostMonitor().subscribe((next) => {
-      hostSnapshot = next;
-      render();
-    });
   });
 
-  // Tool results are the quickest signal that the profile file changed.
-  pi.on("tool_result", (event) => {
-    if (event.toolName.startsWith("ssh_")) scheduleRefresh();
+  pi.registerCommand("ssh-status", {
+    description: "Show SSH host, session connection and tunnel status",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI || ctx.mode !== "tui") {
+        ctx.ui.notify("SSH status needs an interactive session. Use the ssh_status tool instead.", "warning");
+        return;
+      }
+      const state = stateFor(ctx);
+      const { Key, matchesKey, wrapTextWithAnsi } = await import("@earendil-works/pi-tui");
+      while (state.statusClosed) {
+        if (!state.closeStatus) {
+          ctx.ui.notify("SSH status is opening; try again shortly.", "info");
+          return;
+        }
+        const previous = state.statusClosed;
+        state.closeStatus();
+        await previous;
+      }
+
+      const monitor = getHostMonitor(ctx.sessionManager);
+      const connections = state.connections;
+      let hosts: HostMonitorSnapshot = { hosts: [], activeProfile: null, busy: false };
+      let resolveClosed: () => void = () => {};
+      let countdownTimer: ReturnType<typeof setInterval> | null = null;
+      state.statusClosed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+      try {
+        countdownTimer = setInterval(() => state.redraw?.(), 1000);
+        countdownTimer.unref?.();
+        state.unsubscribeHosts = monitor.subscribe((next) => {
+          hosts = next;
+          state.redraw?.();
+        });
+        const snapshot = () => ({
+          ...hosts,
+          connections: connections.snapshot(),
+          tunnels: listTunnels(),
+        });
+        await ctx.ui.custom<void>((tui, _theme, _keybindings, done) => {
+          state.redraw = () => tui.requestRender();
+          state.closeStatus = () => done();
+          pi.events.emit("pi-web/v1/claim-ui", {
+            entry: "./src/web-card.ts",
+            placement: "panel",
+            props: () => toCardState(snapshot()),
+            onMessage: (message: unknown) => {
+              if (message && typeof message === "object" && "type" in message && message.type === "refresh") {
+                monitor.refreshNow(connections);
+              }
+            },
+          });
+          monitor.refreshNow(connections);
+          return {
+            render: (width: number) => [
+              "SSH Status",
+              "",
+              ...(hosts.hosts.length === 0 && !hosts.busy
+                ? ["No SSH hosts configured. Use ssh_setup to add one.", ...renderSshLines(snapshot())]
+                : renderSshLines(snapshot())),
+              "",
+              hosts.busy ? "Checking hosts..." : "Press r to refresh · Esc to close",
+            ].flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width))),
+            handleInput: (data: string) => {
+              if (matchesKey(data, Key.escape)) done();
+              else if (data === "r" || data === "R") monitor.refreshNow(connections);
+            },
+            invalidate: () => {},
+          };
+        });
+      } finally {
+        if (countdownTimer) clearInterval(countdownTimer);
+        state.unsubscribeHosts?.();
+        state.unsubscribeHosts = null;
+        state.redraw = null;
+        state.closeStatus = null;
+        state.statusClosed = null;
+        resolveClosed();
+      }
+    },
   });
 
   // Run something on the active host without spelling out the tool call

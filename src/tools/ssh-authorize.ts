@@ -11,7 +11,7 @@ export const SshAuthorizeTool = {
   name: "ssh_authorize",
   label: "SSH Install Key",
   description:
-    "Set up passwordless login: generate an SSH key if the profile has none, install its public key in the remote authorized_keys, point the profile at it, and verify that a key-only login works. This is what ssh-copy-id does, but it runs in process, so no ssh-keygen or ssh-copy-id has to be installed. Run it once after configuring a host with a password.",
+    "Set up passwordless login: generate an SSH key if the profile has none, install its public key in the remote authorized_keys, point the profile at it, and verify that a key-only login works. This is what ssh-copy-id does, but it runs in process, so no ssh-keygen or ssh-copy-id has to be installed. Run it once after configuring a host with a password. TOTP profiles are not supported.",
   parameters: Type.Object({
     profile: Type.Optional(
       Type.String({ description: "SSH profile to set up. Defaults to the active one." }),
@@ -74,7 +74,7 @@ export const SshAuthorizeTool = {
     const note =
       result.verified && params.removePassword
         ? "\n\nThe stored password has been removed from the profile."
-        : result.verified && profile.password
+        : result.verified && (profile.password || profile.passwordFile)
           ? "\n\nThe password is still stored as a fallback. Re-run with removePassword: true to drop it."
           : "";
 

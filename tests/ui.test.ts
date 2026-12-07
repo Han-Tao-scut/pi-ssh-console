@@ -14,13 +14,15 @@ import * as path from "node:path";
 
 import { stripAnsi } from "../src/ansi.ts";
 import {
-  createSshIndicator,
+  formatConnectionCountdown,
+  renderConnectionLines,
   renderSshLines,
-  renderSshStatus,
   renderTunnelLines,
   renderTunnelStatus,
+  toCardState,
 } from "../src/ui.ts";
-import { renderHostLines } from "../src/host-status.ts";
+import type { SessionConnectionSummary } from "../src/session-connections.ts";
+import { formatHostLine, renderHostLines } from "../src/host-status.ts";
 import type { HostStatus } from "../src/host-status.ts";
 import {
   _clearListeners,
@@ -50,6 +52,29 @@ const remote: RunningTunnel = {
   listenAddress: "127.0.0.1:8080",
   expiresAt: "2026-09-02T11:30:00.000Z",
 };
+
+const countdownNow = Date.now();
+const sessionConnections: SessionConnectionSummary[] = [
+  {
+    profile: "staging",
+    host: "10.0.0.1",
+    port: 22,
+    user: "deploy",
+    count: 2,
+    clients: [
+      { activity: "idle", idleDeadlineAt: countdownNow + 61_000 },
+      { activity: "active" },
+    ],
+  },
+  {
+    profile: "nas",
+    host: "nas.local",
+    port: 2222,
+    user: "admin",
+    count: 1,
+    clients: [{ activity: "held" }],
+  },
+];
 
 const primary: HostStatus = {
   name: "staging",
@@ -120,6 +145,32 @@ describe("what the host overview shows", () => {
     ));
     assert.match(active, /^● ▸ staging  deploy@10\.0\.0\.1:22  up 12 ms  key$/);
     assert.match(other, /^○   backup  admin@nas\.local:2222  timeout  password  hostkey off$/);
+  });
+
+  it("marks a reachable target with its jump host instead of a red error", () => {
+    const behind: HostStatus = {
+      ...primary,
+      name: "compute",
+      profile: { ...primary.profile, jump: "hantao" },
+      state: "up",
+      jumpHost: "hantao",
+      latencyMs: 4,
+      resourceState: "ready",
+      resources: {
+        cpuThreads: 96,
+        cpuPercent: 0,
+        memoryTotalBytes: 754 * 1024 ** 3,
+        memoryUsedBytes: 30 * 1024 ** 3,
+        memoryUsedPercent: 4,
+      },
+    };
+    const line = stripAnsi(formatHostLine(behind, null));
+    assert.match(line, /up 4 ms/);
+    assert.match(line, /jump: hantao/);
+
+    const state = toCardState({ hosts: [behind], activeProfile: null, tunnels: [] });
+    assert.strictEqual(state.hosts[0].jump, "hantao");
+    assert.strictEqual(state.hosts[0].detail, undefined);
   });
 
   it("shows the resolved address when it differs from the host name", () => {
@@ -215,7 +266,72 @@ describe("what the host overview shows", () => {
   });
 });
 
-describe("hosts and tunnels share one panel", () => {
+
+describe("the session connection panel", () => {
+  it("groups connections by host and only shows a count when there are several", () => {
+    const [many, one] = renderConnectionLines(sessionConnections).map(stripAnsi);
+    assert.match(many, /staging/);
+    assert.match(many, /deploy@10\.0\.0\.1:22/);
+    assert.match(many, /×2/);
+    assert.match(many, /idle [01]:\d\d/);
+    assert.match(many, /in use/);
+    assert.match(one, /admin@nas\.local:2222/);
+    assert.match(one, /held/);
+    assert.ok(!one.includes("×1"));
+  });
+
+  it("puts Connections between Hosts and Tunnels", () => {
+    const lines = renderSshLines({
+      hosts: [primary],
+      activeProfile: "staging",
+      connections: sessionConnections,
+      tunnels: [local],
+      checkedAt: "10:20:30",
+    }).map(stripAnsi);
+    const connections = lines.indexOf("Connections  ● 3 open");
+    assert.ok(connections > lines.findIndex((line) => line.startsWith("SSH")));
+    assert.ok(connections < lines.indexOf("Tunnels  ● 1 open"));
+  });
+
+  it("formats the idle deadline and never counts below zero", () => {
+    assert.strictEqual(formatConnectionCountdown(countdownNow + 3 * 60_000, countdownNow), "3:00");
+    assert.strictEqual(formatConnectionCountdown(countdownNow + 1_000, countdownNow), "0:01");
+    assert.strictEqual(formatConnectionCountdown(countdownNow - 5_000, countdownNow), "0:00");
+  });
+
+  it("sends only grouped endpoints and counts to the web card", () => {
+    const state = toCardState({
+      hosts: [],
+      activeProfile: null,
+      connections: sessionConnections,
+      tunnels: [],
+    });
+    assert.deepStrictEqual(state.connections, [
+      {
+        profile: "staging",
+        user: "deploy",
+        host: "10.0.0.1",
+        port: 22,
+        count: 2,
+        clients: [
+          { activity: "idle", idleDeadlineAt: countdownNow + 61_000 },
+          { activity: "active" },
+        ],
+      },
+      {
+        profile: "nas",
+        user: "admin",
+        host: "nas.local",
+        port: 2222,
+        count: 1,
+        clients: [{ activity: "held" }],
+      },
+    ]);
+    assert.ok(!JSON.stringify(state).includes("super-secret"));
+  });
+});
+
+describe("hosts, connections and tunnels share one panel", () => {
   it("separates the two sections with a blank line", () => {
     const lines = renderSshLines({
       hosts: [primary],
@@ -229,98 +345,6 @@ describe("hosts and tunnels share one panel", () => {
     assert.ok(lines.some((line) => stripAnsi(line).startsWith("Tunnels")));
   });
 
-  it("summarizes hosts, failures and tunnels", () => {
-    assert.strictEqual(
-      renderSshStatus({ hosts: [primary, backup], activeProfile: "staging", tunnels: [local] }),
-      "2 SSH hosts | 1 unreachable | 1 tunnel",
-    );
-    assert.strictEqual(renderSshStatus({ hosts: [], activeProfile: null, tunnels: [] }), "");
-  });
-});
-
-describe("drawing on whatever pi offers", () => {
-  const snapshot = {
-    hosts: [primary],
-    activeProfile: "staging",
-    tunnels: [local],
-    checkedAt: "10:20:30",
-  };
-
-  it("uses both surfaces when both exist", () => {
-    const calls: string[] = [];
-    const show = createSshIndicator({
-      hasUI: true,
-      ui: {
-        setWidget: (id, lines) => calls.push(`widget:${id}:${lines.length}`),
-        setStatus: (id, text) => calls.push(`status:${id}:${text}`),
-      },
-    });
-
-    show(snapshot);
-    assert.deepStrictEqual(calls, [
-      "widget:pi-ssh:7",
-      "status:pi-ssh:1 SSH host | 1 tunnel",
-    ]);
-  });
-
-  it("does not redraw unchanged content", () => {
-    const calls: string[] = [];
-    const show = createSshIndicator({
-      ui: {
-        setWidget: (_id, lines) => calls.push(`widget:${lines.length}`),
-        setStatus: (_id, text) => calls.push(`status:${text}`),
-      },
-    });
-    show(snapshot);
-    show(snapshot);
-    assert.deepStrictEqual(calls, [
-      "widget:7",
-      "status:1 SSH host | 1 tunnel",
-    ]);
-  });
-
-  it("clears both when nothing is configured or open", () => {
-    const calls: Array<{ lines?: string[]; text?: string }> = [];
-    const show = createSshIndicator({
-      ui: {
-        setWidget: (_id, lines) => calls.push({ lines }),
-        setStatus: (_id, text) => calls.push({ text }),
-      },
-    });
-
-    show({ hosts: [], activeProfile: null, tunnels: [] });
-    assert.deepStrictEqual(calls[0].lines, []);
-    assert.strictEqual(calls[1].text, "");
-  });
-
-  it("copes with a pi that has only one of the two", () => {
-    let seen = "";
-    const onlyStatus = createSshIndicator({ ui: { setStatus: (_id, text) => (seen = text) } });
-    onlyStatus(snapshot);
-    assert.strictEqual(seen, "1 SSH host | 1 tunnel");
-
-    let lines: string[] = [];
-    const onlyWidget = createSshIndicator({ ui: { setWidget: (_id, l) => (lines = l) } });
-    onlyWidget(snapshot);
-    assert.strictEqual(lines.length, 7);
-  });
-
-  it("does nothing at all when there is no interface", () => {
-    assert.doesNotThrow(() => createSshIndicator(undefined)(snapshot));
-    assert.doesNotThrow(() => createSshIndicator({})(snapshot));
-    assert.doesNotThrow(() => createSshIndicator({ hasUI: false, ui: {} })(snapshot));
-  });
-
-  it("survives an interface that throws", () => {
-    const show = createSshIndicator({
-      ui: {
-        setWidget: () => {
-          throw new Error("terminal went away");
-        },
-      },
-    });
-    assert.doesNotThrow(() => show(snapshot));
-  });
 });
 
 describe("the indicator follows real tunnels", () => {

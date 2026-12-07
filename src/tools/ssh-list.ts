@@ -4,7 +4,7 @@
 
 import { Type } from "typebox";
 import { resolveForConnection, withNote } from "./shared.ts";
-import { listDirectory, withConnection } from "../clients/ssh-client.ts";
+import { listDirectory, withConnection, type ConnectionPool } from "../clients/ssh-client.ts";
 import { formatDirectory } from "../formatting/formatters.ts";
 
 export const SshListTool = {
@@ -26,17 +26,20 @@ export const SshListTool = {
     _toolCallId: string,
     params: { path: string; profile?: string; acceptNewHostKey?: boolean },
     signal: AbortSignal,
+    pool?: ConnectionPool,
   ) {
     const { name, profile, note } = await resolveForConnection(params.profile, {
       acceptNewHostKey: params.acceptNewHostKey,
       signal,
+      pool,
     });
     const remotePath = params.path?.trim() || ".";
 
     const entries = await withConnection(
       profile,
-      { signal, acceptNewHostKey: params.acceptNewHostKey },
-      (connection) => listDirectory(connection, remotePath),
+      { signal, acceptNewHostKey: params.acceptNewHostKey, profileName: name },
+      (connection) => listDirectory(connection, remotePath, signal),
+      pool,
     );
 
     return {

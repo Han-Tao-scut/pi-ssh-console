@@ -63,6 +63,26 @@ describe("reachability probes", () => {
     }
   });
 
+  it("keeps a jump host as routing metadata rather than an error detail", async () => {
+    const status = await probeHost("compute", { ...profile(22), jump: "hantao" });
+    assert.strictEqual(status.state, "via-jump");
+    assert.strictEqual(status.jumpHost, "hantao");
+    assert.strictEqual(status.detail, undefined);
+    assert.match(stripAnsi(formatHostLine(status, null)), /via jump.*jump: hantao/);
+  });
+
+  it("keeps the jump marker after authenticated metrics change the state to up", () => {
+    const status = {
+      ...initialHostStatuses({
+        compute: { ...profile(22), jump: "hantao" },
+      })[0],
+      state: "up" as const,
+      jumpHost: "hantao",
+      latencyMs: 4,
+    };
+    assert.match(stripAnsi(formatHostLine(status, null)), /up 4 ms.*jump: hantao/);
+  });
+
   it("reports a closed port as refused", async () => {
     const port = await freePort();
     const status = await probeHost("closed", profile(port), { timeoutMs: 1_000 });
