@@ -8,7 +8,7 @@ SSH client for the [pi coding agent](https://github.com/earendil-works/pi): run 
 
 Version 2.0 adds the Pi Web SSH console, password and TOTP login, jump hosts, and automatic reclamation of idle connections. Existing profiles and tool names from 1.x continue to work.
 
-![SSH console card in Pi Web](https://raw.githubusercontent.com/Han-Tao-scut/pi-ssh-console/main/docs/pi-web-ssh-card.png)
+![SSH console card in Pi Web](https://raw.githubusercontent.com/Han-Tao-scut/pi-ssh-console/refs/heads/main/docs/pi-web-ssh-card.png)
 
 _Screenshot uses demo hosts only; no real infrastructure, public IP, keys or TOTP seed is shown._
 
@@ -72,7 +72,7 @@ In the pi terminal, `/ssh-status` opens a text view: `r` refreshes and `Esc` clo
 
 ## Pi Web card
 
-![Pi Web with the SSH console in the right panel](https://raw.githubusercontent.com/Han-Tao-scut/pi-ssh-console/main/docs/pi-web-overview.png)
+![Pi Web with the SSH console in the right panel](https://raw.githubusercontent.com/Han-Tao-scut/pi-ssh-console/refs/heads/main/docs/pi-web-overview.png)
 
 Run `/ssh-status` in an interactive Pi Web session. The card opens in a right-panel tab, so the conversation and the SSH console remain usable side by side.
 
