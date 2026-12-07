@@ -6,3 +6,6 @@ dist/
 *.png
 !screenshot.png
 .DS_Store
+
+# README assets
+!docs/*.png
